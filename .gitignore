@@ -1,0 +1,8 @@
+.telecharger*
+cookies.txt
+*.log
+*.part
+*.ytdl
+*.aria2
+.DS_Store
+Thumbs.db
