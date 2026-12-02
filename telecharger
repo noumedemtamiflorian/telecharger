@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
 
 # ==============================================================================
-#  NOM : telecharger (V4.3)
+#  NOM : telecharger (V4.4)
 #  DESCRIPTION : Téléchargeur multimédia rapide, résilient et interactif
 #                Compatible Termux (Android), Linux, macOS et Windows (Git Bash / WSL)
+#
+#  NOUVEAUTÉS V4.4 :
+#   - Reprise des playlists interrompues en tant que playlist (avec profil & archive)
+#   - Gestionnaire de playlists (option p) : suivi, lots de N vidéos, suppression sélective
+#   - Gestion groupée des inachevés (option i) : fusion vidéo/audio, tri par taille et nettoyage rapide
+#   - Collecteur de pages paginées (option c) : scan par plage de pages, filtrage et export .txt
+#   - Connexion simplifiée via navigateur (--cookies-from-browser) ou cookies.txt (o / Options > 9)
+#   - Traversée automatique des vidéos privées/indisponibles en playlist (Options > 11)
+#   - Suppression de vidéos déjà transférées sans jamais les retélécharger
+#   - Détection d'espace disque saturé (arrêt propre et sauvegarde de la progression)
 #
 #  NOUVEAUTÉS V4.3 :
 #   - Support multiplateforme : Termux, Linux, macOS (Bash 3.2+), WSL, Git Bash
@@ -28,7 +38,7 @@
 #    telecharger -h                   Aide
 # ==============================================================================
 
-VERSION="4.3"
+VERSION="4.4"
 
 # Couleurs
 C_RESET='\033[0m'
@@ -147,6 +157,7 @@ HISTORY_FILE="$HOME/.telecharger_history.log"
 ARCHIVE_FILE="$HOME/.telecharger_archive.txt"
 CONF_FILE="$HOME/.telecharger.conf"
 PENDING_FILE="$HOME/.telecharger_pending.txt"
+PLAYLISTS_FILE="$HOME/.telecharger_playlists.json"
 NO_CFFI_STAMP="$HOME/.telecharger_no_cffi"
 
 init_tmp_dir
@@ -154,6 +165,9 @@ ERR_FILE="$TMP_DIR/ytdlp_last_err.log"
 OUT_FILE="$TMP_DIR/ytdlp_last_file.txt"
 INFO_FILE="$TMP_DIR/ytdlp_info.json"
 SELECTOR_PY="$TMP_DIR/telecharger_select.py"
+PLAYLIST_PY="$TMP_DIR/telecharger_playlist.py"
+CRAWLER_PY="$TMP_DIR/telecharger_crawler.py"
+CATALOG_JSON="$TMP_DIR/telecharger_catalog.json"
 
 # Erreurs qui justifient d'essayer un autre format (et pas seulement un autre mode)
 FMT_ERR_RE='Requested format is not available|format is not available|No video formats|Postprocessing|ffmpeg|Conversion failed|merge'
@@ -161,6 +175,12 @@ FMT_ERR_RE='Requested format is not available|format is not available|No video f
 NET_ERR_RE='Failed to resolve|No address associated|Temporary failure in name resolution|Name or service not known|timed out|Connection reset|Connection refused|Connection aborted|Network is unreachable|RemoteDisconnected|IncompleteRead|HTTP Error 50[234]'
 # Erreurs qui peuvent disparaître en imitant un vrai navigateur
 IMP_ERR_RE='HTTP Error 403|HTTP Error 429|Cloudflare|captcha|Unsupported URL|impersonat'
+# Erreurs d'espace disque insuffisant : arrêt immédiat sans relance
+DISK_ERR_RE='No space left on device|Errno 28|ENOSPC|not enough space|Disk quota exceeded|cannot write'
+# Erreurs liées à l'authentification / accès privé
+AUTH_ERR_RE='Private video|Sign in to confirm|age-restricted|confirm your age|members-only|Join this channel|login required|This video is available to this channel'
+# Erreurs de lecture de la base de cookies du navigateur
+COOKIE_DB_ERR_RE='Could not copy .* cookie|failed to load cookies|could not find .* cookies database|DPAPI|SecretStorage|kwallet|keyring'
 
 # Options (valeurs par défaut, remplacées par ~/.telecharger.conf)
 EMBED_SUBS="non"
@@ -173,6 +193,8 @@ NOTIFY="oui"
 WIFI_WARN="oui"
 ARCHIVE="oui"
 COOKIES_FILE=""
+COOKIES_BROWSER=""
+SKIP_UNAVAILABLE="oui"
 
 # Variables globales
 url=""
@@ -196,8 +218,15 @@ PROFILE=""
 META=()          # résultat de l'analyse unique (voir analyze_url)
 INFO_URL=""      # lien correspondant au JSON en cache
 IMP_OPTS=()      # --impersonate chrome si le site l'exige
+AUTH_OPTS=()     # --cookies-from-browser ou --cookies
 HAS_IMP=0        # curl_cffi disponible ?
 WAKE_PID=""      # PID de caffeinate (macOS)
+CURRENT_PROFILE="max"
+CURRENT_PL_KEY=""
+DOWNLOAD_ACTIVE=0
+PL_BATCH_MODE=0
+PL_HANDLED=0
+_AUTH_RETRYING=0
 
 # ==============================================================================
 #  0. CONFIGURATION, AIDE, ARGUMENTS, INSTALLATION
@@ -253,7 +282,7 @@ load_config() {
         val="${val%\"}"
         val="${val#\"}"
         case "$key" in
-            DOWNLOAD_DIR|EMBED_SUBS|EMBED_THUMB|EMBED_META|FAST_MODE|SPONSORBLOCK|SORT|NOTIFY|WIFI_WARN|ARCHIVE|COOKIES_FILE)
+            DOWNLOAD_DIR|EMBED_SUBS|EMBED_THUMB|EMBED_META|FAST_MODE|SPONSORBLOCK|SORT|NOTIFY|WIFI_WARN|ARCHIVE|COOKIES_FILE|COOKIES_BROWSER|SKIP_UNAVAILABLE)
                 printf -v "$key" '%s' "$val" ;;
         esac
     done < "$CONF_FILE"
@@ -272,7 +301,92 @@ NOTIFY="$NOTIFY"
 WIFI_WARN="$WIFI_WARN"
 ARCHIVE="$ARCHIVE"
 COOKIES_FILE="$COOKIES_FILE"
+COOKIES_BROWSER="$COOKIES_BROWSER"
+SKIP_UNAVAILABLE="$SKIP_UNAVAILABLE"
 EOF
+}
+
+has_auth() {
+    [ -n "$COOKIES_BROWSER" ] || { [ -n "$COOKIES_FILE" ] && [ -f "$COOKIES_FILE" ]; }
+}
+
+auth_label() {
+    if [ -n "$COOKIES_BROWSER" ]; then
+        echo "navigateur ($COOKIES_BROWSER)"
+    elif [ -n "$COOKIES_FILE" ] && [ -f "$COOKIES_FILE" ]; then
+        echo "cookies.txt ($(basename "$COOKIES_FILE"))"
+    else
+        echo "aucune"
+    fi
+}
+
+build_auth_opts() {
+    AUTH_OPTS=()
+    if [ -n "$COOKIES_BROWSER" ]; then
+        AUTH_OPTS=("--cookies-from-browser" "$COOKIES_BROWSER")
+    elif [ -n "$COOKIES_FILE" ] && [ -f "$COOKIES_FILE" ]; then
+        AUTH_OPTS=("--cookies" "$COOKIES_FILE")
+    fi
+}
+
+configure_auth() {
+    local ch val p
+    echo -e "\n${C_BOLD}🔐 CONNEXION / COOKIES${C_RESET} (actuelle : $(auth_label))"
+    echo "  1) Firefox"
+    echo "  2) Google Chrome"
+    echo "  3) Brave"
+    echo "  4) Chromium"
+    echo "  5) Microsoft Edge"
+    echo "  6) Autre navigateur / profil précis (ex : opera, vivaldi, firefox:profil)"
+    echo "  7) Fichier cookies.txt (export manuel)"
+    echo "  8) Déconnecter (effacer navigateur et cookies.txt)"
+    read -r -p "Choix (1-8, Entrée = annuler) : " ch
+
+    case "$ch" in
+        1) COOKIES_BROWSER="firefox"; COOKIES_FILE="" ;;
+        2) COOKIES_BROWSER="chrome"; COOKIES_FILE="" ;;
+        3) COOKIES_BROWSER="brave"; COOKIES_FILE="" ;;
+        4) COOKIES_BROWSER="chromium"; COOKIES_FILE="" ;;
+        5) COOKIES_BROWSER="edge"; COOKIES_FILE="" ;;
+        6)
+            read -r -p "Nom navigateur (yt-dlp --cookies-from-browser) : " val
+            val=$(echo "$val" | tr -d '[:space:]')
+            [ -n "$val" ] || return 1
+            COOKIES_BROWSER="$val"
+            COOKIES_FILE=""
+            ;;
+        7)
+            read -r -p "Chemin du cookies.txt : " p
+            p="${p/#\~/$HOME}"
+            if [ -n "$p" ] && [ -f "$p" ]; then
+                COOKIES_FILE="$p"
+                COOKIES_BROWSER=""
+            else
+                echo -e "${C_RED}❌ Fichier introuvable.${C_RESET}"
+                return 1
+            fi
+            ;;
+        8)
+            COOKIES_BROWSER=""
+            COOKIES_FILE=""
+            save_config
+            echo -e "${C_GREEN}✅ Connexion effacée.${C_RESET}"
+            return 1
+            ;;
+        "")
+            return 1
+            ;;
+        *)
+            echo -e "${C_RED}Choix invalide.${C_RESET}"
+            return 1
+            ;;
+    esac
+    save_config
+    if has_auth; then
+        echo -e "${C_GREEN}✅ Connexion configurée : $(auth_label)${C_RESET}"
+        return 0
+    fi
+    return 1
 }
 
 show_help() {
@@ -402,9 +516,26 @@ cleanup() {
     wake_unlock
 }
 
+finalize_partial_download() {
+    [ "$DOWNLOAD_ACTIVE" -eq 1 ] || return 0
+    DOWNLOAD_ACTIVE=0
+    if [ -s "$OUT_FILE" ]; then
+        media_scan
+        history_add
+        if [ "$PLAYLIST_FLAG" = "--yes-playlist" ] && [ -n "$CURRENT_PL_KEY" ]; then
+            pl_helper set-meta "$PLAYLISTS_FILE" "$CURRENT_PL_KEY" folder_from_outfile "$OUT_FILE" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
 # Ctrl+C : on quitte vraiment (avant, le script passait au plan suivant)
 on_interrupt() {
-    echo -e "\n${C_YELLOW}⏹️  Arrêté (Ctrl+C). Le fichier partiel est conservé : relance 'telecharger' pour le reprendre.${C_RESET}"
+    finalize_partial_download
+    if [ "$PLAYLIST_FLAG" = "--yes-playlist" ]; then
+        echo -e "\n${C_YELLOW}⏹️  Arrêté (Ctrl+C). La progression de la playlist est enregistrée : tape 'p' ou 'i' dans le menu pour reprendre.${C_RESET}"
+    else
+        echo -e "\n${C_YELLOW}⏹️  Arrêté (Ctrl+C). Le fichier partiel est conservé : tape 'i' dans le menu pour le reprendre.${C_RESET}"
+    fi
     exit 130
 }
 trap cleanup EXIT
@@ -546,59 +677,401 @@ find_url_for_id() {
     return 0
 }
 
-check_unfinished() {
-    [ "$AUTO" -eq 0 ] || return 0
-    local parts=() p name id purl size rep _line
-    while IFS= read -r _line || [ -n "$_line" ]; do
-        [ -n "$_line" ] && parts+=("$_line")
-    done < <(find "$DOWNLOAD_DIR" -maxdepth 3 -type f -name '*.part' -mmin +1 2>/dev/null)
-    [ "${#parts[@]}" -eq 0 ] && return 0
+resume_orphan_item() {
+    local vid="$1" name="$2" purl="" is_pl=0 pl_choice
+    [ -n "$vid" ] && purl=$(find_url_for_id "$vid")
+    if [ -z "$purl" ]; then
+        read -r -p "   Lien d'origine introuvable, colle-le : " purl
+        purl=$(tr -d '[:space:]' <<< "$purl")
+    fi
+    if [[ ! "$purl" =~ ^https?:// ]]; then
+        echo -e "${C_RED}   Lien invalide, ignoré.${C_RESET}"
+        return 1
+    fi
+    url="$purl"
+    IMP_OPTS=()
+    META=()
+    CURRENT_PL_KEY=""
+    PL_HANDLED=0
+    [[ "$purl" =~ ([?&]list=|/playlist(\?|/)) ]] && is_pl=1
+    if [ "$is_pl" -eq 1 ]; then
+        read -r -p "   Lien de playlist détecté : reprendre la playlist (P) ou juste cette vidéo (v) ? [P/v] : " pl_choice
+        if [[ ! "$pl_choice" =~ ^[vV]$ ]]; then
+            echo -e "\n${C_BLUE}🔍 Analyse de la playlist...${C_RESET}"
+            if analyze_url detect && [ "${META[0]}" = "playlist" ]; then
+                detect_multi
+                if [ "$PL_HANDLED" -eq 1 ]; then
+                    PL_HANDLED=0
+                elif [ "$PLAYLIST_FLAG" = "--yes-playlist" ]; then
+                    choose_profile
+                    [ -n "$PROFILE" ] && run_profile "$PROFILE"
+                else
+                    run_profile max
+                fi
+                return 0
+            fi
+        fi
+    fi
+    PLAYLIST_FLAG="--no-playlist"
+    PLAYLIST_ITEMS=()
+    run_profile max
+    return 0
+}
 
-    echo -e "${C_YELLOW}${C_BOLD}⏸️  ${#parts[@]} téléchargement(s) inachevé(s) :${C_RESET}"
-    for p in "${parts[@]}"; do
-        name=$(basename "$p" .part)
-        id=$(sed -n 's/.*\[\([^]]*\)\][^[]*$/\1/p' <<< "$name")
-        size=$(du -h "$p" | awk '{print $1}')
-        purl=""
-        [ -n "$id" ] && purl=$(find_url_for_id "$id")
+orphan_item_action() {
+    local row="$1" idx gkey vid fcnt dbytes data_h gname purl="" act res dgrp dfil dfreed
+    IFS='|' read -r idx gkey vid fcnt dbytes data_h gname <<< "$row"
+    [ -n "$vid" ] && purl=$(find_url_for_id "$vid")
+    echo -e "\n📄 ${C_BOLD}${gname}${C_RESET}  (${data_h}, ${fcnt} fichier(s))"
+    [ -n "$purl" ] && echo "   🔗 ${purl:0:75}"
+    read -r -p "   r = reprendre | s = supprimer | Entrée = annuler : " act
+    case "$act" in
+        r|R)
+            resume_orphan_item "$vid" "$gname"
+            return 0
+            ;;
+        s|S)
+            res=$(pl_helper orphan-clean "$PLAYLISTS_FILE" "$DOWNLOAD_DIR" group "$gkey")
+            IFS='|' read -r dgrp dfil dfreed <<< "$res"
+            echo -e "${C_GREEN}   🗑️  Supprimé (${dfil:-0} fichier(s), ${dfreed:-0 o} libérés).${C_RESET}"
+            return 0
+            ;;
+    esac
+    return 1
+}
 
-        echo -e "\n📄 ${name:0:70}  ${C_BOLD}(${size} déjà reçus)${C_RESET}"
-        [ -n "$purl" ] && echo "   🔗 ${purl:0:70}"
-        read -r -p "   r = reprendre | s = supprimer | Entrée = plus tard : " rep
+browse_orphan_list() {
+    local flt="${1:-all}" page_size=20 offset=0
+    local rows=() _line total end i idx gkey vid fcnt dbytes data_h gname extra rep spec conf res dgrp dfil dfreed
+
+    while true; do
+        rows=()
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            [ -n "$_line" ] && rows+=("$_line")
+        done < <(pl_helper orphan-list "$PLAYLISTS_FILE" "$DOWNLOAD_DIR" "$flt")
+
+        total=${#rows[@]}
+        if [ "$total" -eq 0 ]; then
+            echo -e "${C_YELLOW}Aucun téléchargement dans cette catégorie.${C_RESET}\n"
+            return 0
+        fi
+        [ "$offset" -ge "$total" ] && offset=0
+
+        end=$((offset + page_size))
+        [ "$end" -gt "$total" ] && end=$total
+
+        echo ""
+        for ((i = offset; i < end; i++)); do
+            IFS='|' read -r idx gkey vid fcnt dbytes data_h gname <<< "${rows[i]}"
+            extra=""
+            [ "${fcnt:-1}" -gt 1 ] && extra=" [${fcnt} fichiers]"
+            printf "  %3s. %-11s %s%s\n" "$idx" "($data_h)" "${gname:0:55}" "$extra"
+        done
+
+        echo ""
+        if [ "$end" -lt "$total" ]; then
+            echo "   -- ${end}/${total} affichés --"
+            read -r -p "   Numéro = action | s <plage> = supprimer | Entrée = suite | q = retour : " rep
+        else
+            read -r -p "   Numéro = action | s <plage> = supprimer | q/Entrée = retour : " rep
+        fi
+
         case "$rep" in
-            r|R)
-                if [ -z "$purl" ]; then
-                    read -r -p "   Lien d'origine introuvable, colle-le : " purl
-                    purl=$(tr -d '[:space:]' <<< "$purl")
-                fi
-                if [[ ! "$purl" =~ ^https?:// ]]; then
-                    echo -e "${C_RED}   Lien invalide, ignoré.${C_RESET}"
-                    continue
-                fi
-                url="$purl"
-                IMP_OPTS=()
-                META=()
-                PLAYLIST_FLAG="--no-playlist"
-                PLAYLIST_ITEMS=()
-                run_profile max
+            q|Q)
+                echo ""
+                return 0
                 ;;
-            s|S)
-                rm -f -- "$p" "$p.aria2" "${p%.part}.ytdl"
-                echo -e "${C_GREEN}   🗑️  Supprimé.${C_RESET}"
+            "")
+                if [ "$end" -lt "$total" ]; then
+                    offset=$end
+                else
+                    echo ""
+                    return 0
+                fi
+                ;;
+            *)
+                if [[ "$rep" =~ ^[0-9]+$ ]]; then
+                    if [ "$rep" -ge 1 ] && [ "$rep" -le "$total" ]; then
+                        orphan_item_action "${rows[rep - 1]}" && offset=0
+                    else
+                        echo -e "${C_RED}   Numéro hors plage (1-${total}).${C_RESET}"
+                    fi
+                elif [[ "$rep" =~ ^[sS][[:space:]]*([0-9:,-]+)$ ]]; then
+                    spec="${BASH_REMATCH[1]}"
+                    read -r -p "   Confirmer la suppression de la sélection (${spec}) ? (o/N) : " conf
+                    if [[ "$conf" =~ ^[oOyY]$ ]]; then
+                        res=$(pl_helper orphan-clean "$PLAYLISTS_FILE" "$DOWNLOAD_DIR" indices "$spec" "$flt")
+                        IFS='|' read -r dgrp dfil dfreed <<< "$res"
+                        echo -e "${C_GREEN}   🗑️  ${dgrp:-0} vidéo(s) supprimée(s) (${dfil:-0} fichier(s), ${dfreed:-0 o} libérés).${C_RESET}"
+                        offset=0
+                    else
+                        echo -e "${C_YELLOW}   Suppression annulée.${C_RESET}"
+                    fi
+                else
+                    echo -e "${C_RED}   Choix invalide (ex: 3, s 1:5, s 1,4, Entrée, q).${C_RESET}"
+                fi
                 ;;
         esac
     done
-    echo ""
+}
+
+manage_orphan_parts() {
+    local first=1 summary total_g total_f total_b total_h empty_g empty_f nonempty_g nonempty_f nonempty_b nonempty_h
+    local small_rows=() _line idx gkey vid fcnt dbytes data_h gname extra rep conf res dgrp dfil dfreed
+
+    while true; do
+        summary=$(pl_helper orphan-summary "$PLAYLISTS_FILE" "$DOWNLOAD_DIR")
+        IFS='|' read -r total_g total_f total_b total_h empty_g empty_f nonempty_g nonempty_f nonempty_b nonempty_h <<< "$summary"
+
+        if [ "${total_g:-0}" -eq 0 ]; then
+            [ "$first" -eq 1 ] && return 1
+            echo -e "${C_GREEN}✅ Plus aucun fichier partiel inachevé.${C_RESET}\n"
+            return 0
+        fi
+        first=0
+
+        echo -e "\n${C_YELLOW}${C_BOLD}⏸️  ${total_g} téléchargement(s) inachevé(s) (${total_f} fichiers — ${total_h})${C_RESET}"
+        [ "${nonempty_g:-0}" -gt 0 ] && echo -e "   • ${nonempty_g} avec données reçues (${nonempty_h})"
+        [ "${empty_g:-0}" -gt 0 ] && echo -e "   • ${empty_g} vide(s) à 0 o (${empty_f} fichier(s) résiduel(s))"
+
+        small_rows=()
+        if [ "$total_g" -le 10 ]; then
+            echo ""
+            while IFS= read -r _line || [ -n "$_line" ]; do
+                [ -n "$_line" ] && small_rows+=("$_line")
+            done < <(pl_helper orphan-list "$PLAYLISTS_FILE" "$DOWNLOAD_DIR" all)
+            for _line in "${small_rows[@]}"; do
+                IFS='|' read -r idx gkey vid fcnt dbytes data_h gname <<< "$_line"
+                extra=""
+                [ "${fcnt:-1}" -gt 1 ] && extra=" [${fcnt} fichiers]"
+                printf "  %3s. %-11s %s%s\n" "$idx" "($data_h)" "${gname:0:55}" "$extra"
+            done
+        fi
+
+        echo ""
+        [ "${empty_g:-0}" -gt 0 ] && echo "  v) Nettoyer tous les fichiers vides à 0 o (${empty_g} vidéo(s))"
+        echo "  t) Tout supprimer (${total_g} vidéo(s), ${total_f} fichier(s))"
+        [ "${nonempty_g:-0}" -gt 0 ] && echo "  d) Lister / reprendre ceux avec données (${nonempty_g})"
+        echo "  l) Lister tous les inachevés (${total_g})"
+        [ "$total_g" -le 10 ] && echo "  Ou entre un numéro (1-${total_g}) pour reprendre / supprimer"
+        read -r -p "Choix (q/Entrée = retour) : " rep
+
+        case "$rep" in
+            ""|q|Q)
+                echo ""
+                return 0
+                ;;
+            v|V)
+                if [ "${empty_g:-0}" -gt 0 ]; then
+                    read -r -p "Supprimer les ${empty_g} vidéo(s) vide(s) à 0 o (${empty_f} fichier(s)) ? (o/N) : " conf
+                    if [[ "$conf" =~ ^[oOyY]$ ]]; then
+                        res=$(pl_helper orphan-clean "$PLAYLISTS_FILE" "$DOWNLOAD_DIR" empty)
+                        IFS='|' read -r dgrp dfil dfreed <<< "$res"
+                        echo -e "${C_GREEN}🗑️  ${dgrp:-0} vidéo(s) vide(s) nettoyée(s) (${dfil:-0} fichier(s), ${dfreed:-0 o} libérés).${C_RESET}"
+                    else
+                        echo -e "${C_YELLOW}Nettoyage annulé.${C_RESET}"
+                    fi
+                fi
+                ;;
+            t|T)
+                read -r -p "Supprimer DÉFINITIVEMENT les ${total_g} téléchargement(s) inachevé(s) (${total_f} fichier(s)) ? (o/N) : " conf
+                if [[ "$conf" =~ ^[oOyY]$ ]]; then
+                    res=$(pl_helper orphan-clean "$PLAYLISTS_FILE" "$DOWNLOAD_DIR" all)
+                    IFS='|' read -r dgrp dfil dfreed <<< "$res"
+                    echo -e "${C_GREEN}🗑️  ${dgrp:-0} vidéo(s) supprimée(s) (${dfil:-0} fichier(s), ${dfreed:-0 o} libérés).${C_RESET}"
+                else
+                    echo -e "${C_YELLOW}Suppression annulée.${C_RESET}"
+                fi
+                ;;
+            d|D)
+                if [ "${nonempty_g:-0}" -gt 0 ]; then
+                    browse_orphan_list nonempty
+                else
+                    echo -e "${C_YELLOW}Aucun fichier avec données reçues.${C_RESET}"
+                fi
+                ;;
+            l|L)
+                browse_orphan_list all
+                ;;
+            *)
+                if [ "$total_g" -le 10 ] && [[ "$rep" =~ ^[0-9]+$ ]] && [ "$rep" -ge 1 ] && [ "$rep" -le "${#small_rows[@]}" ]; then
+                    orphan_item_action "${small_rows[rep - 1]}"
+                else
+                    echo -e "${C_RED}Choix invalide.${C_RESET}"
+                fi
+                ;;
+        esac
+    done
+}
+
+manage_unfinished_playlists() {
+    # 1. Playlists en cours (reprise en mode playlist, gestion et suppression sélective)
+    local pl_rows=() _line
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        [ -n "$_line" ] && pl_rows+=("$_line")
+    done < <(pl_helper list "$PLAYLISTS_FILE" "$ARCHIVE_FILE" "$DOWNLOAD_DIR" in_progress)
+
+    if [ "${#pl_rows[@]}" -gt 0 ]; then
+        echo -e "\n${C_YELLOW}${C_BOLD}📚 ${#pl_rows[@]} playlist(s) en cours :${C_RESET}"
+        local k st title prof items total target arch on_disk transf rem part_cnt disk_h part_h pl_url rep
+        for _line in "${pl_rows[@]}"; do
+            IFS='|' read -r k st title prof items total target arch on_disk transf rem part_cnt disk_h part_h pl_url <<< "$_line"
+            echo -e "\n📌 ${C_BOLD}${title:0:65}${C_RESET}  (profil : ${prof})"
+            echo -e "   📊 ${arch}/${target} archivées | ⏳ ${rem} restante(s) | 💾 ${on_disk} sur disque (${disk_h}) | ⏸️ ${part_cnt} partiel(s)"
+            read -r -p "   r = reprendre | g = gérer/supprimer | s = retirer | q = retour | Entrée = suivant : " rep
+            case "$rep" in
+                q|Q) echo ""; return 0 ;;
+                r|R) resume_playlist "$k" ;;
+                g|G) manage_playlist "$k" ;;
+                s|S)
+                    pl_helper remove "$PLAYLISTS_FILE" "$k"
+                    echo -e "${C_GREEN}   🗑️  Retirée de la liste (les fichiers sur disque sont conservés).${C_RESET}"
+                    ;;
+            esac
+        done
+        echo ""
+    fi
+
+    # 2. Anciens liens de playlist enregistrés dans PENDING_FILE (migration v4.3)
+    if [ -s "$PENDING_FILE" ]; then
+        local pending_pls=() p_url conf rep
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            [[ "$_line" =~ ^https?:// ]] || continue
+            if [[ "$_line" =~ ([?&]list=|/playlist(\?|/)) ]] && ! pl_helper has-url "$PLAYLISTS_FILE" "$_line"; then
+                pending_pls+=("$_line")
+            fi
+        done < "$PENDING_FILE"
+
+        if [ "${#pending_pls[@]}" -gt 0 ]; then
+            echo -e "${C_YELLOW}${C_BOLD}📑 ${#pending_pls[@]} playlist(s) interrompue(s) détectée(s) :${C_RESET}"
+            for p_url in "${pending_pls[@]}"; do
+                echo -e "\n🔗 ${p_url:0:75}"
+                read -r -p "   r = reprendre la playlist | s = ignorer | t = tout ignorer | q = retour | Entrée = suivant : " rep
+                case "$rep" in
+                    q|Q) echo ""; return 0 ;;
+                    r|R)
+                        url="$p_url"
+                        IMP_OPTS=()
+                        META=()
+                        CURRENT_PL_KEY=""
+                        PL_HANDLED=0
+                        echo -e "\n${C_BLUE}🔍 Analyse de la playlist...${C_RESET}"
+                        if analyze_url detect; then
+                            detect_multi
+                            if [ "$PL_HANDLED" -eq 1 ]; then
+                                PL_HANDLED=0
+                            elif [ "$PLAYLIST_FLAG" = "--yes-playlist" ]; then
+                                choose_profile
+                                [ -n "$PROFILE" ] && run_profile "$PROFILE"
+                            else
+                                run_profile max
+                            fi
+                        else
+                            echo -e "${C_RED}❌ Impossible de lire ce lien.${C_RESET}"
+                            explain_error
+                        fi
+                        ;;
+                    s|S)
+                        grep -vxF "$p_url" "$PENDING_FILE" > "$PENDING_FILE.tmp" && mv "$PENDING_FILE.tmp" "$PENDING_FILE"
+                        echo -e "${C_GREEN}   🗑️  Retirée de la file d'attente.${C_RESET}"
+                        ;;
+                    t|T)
+                        read -r -p "   Ignorer et retirer les ${#pending_pls[@]} playlist(s) de la file d'attente ? (o/N) : " conf
+                        if [[ "$conf" =~ ^[oOyY]$ ]]; then
+                            for p_url in "${pending_pls[@]}"; do
+                                grep -vxF "$p_url" "$PENDING_FILE" > "$PENDING_FILE.tmp" && mv "$PENDING_FILE.tmp" "$PENDING_FILE"
+                            done
+                            echo -e "${C_GREEN}   🗑️  ${#pending_pls[@]} playlist(s) retirée(s) de la file d'attente.${C_RESET}"
+                            break
+                        fi
+                        ;;
+                esac
+            done
+            echo ""
+        fi
+    fi
+}
+
+check_unfinished() {
+    [ "$AUTO" -eq 0 ] || return 0
+    local first=1
+    while true; do
+        local pl_rows=() pending_pls=() _line
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            [ -n "$_line" ] && pl_rows+=("$_line")
+        done < <(pl_helper list "$PLAYLISTS_FILE" "$ARCHIVE_FILE" "$DOWNLOAD_DIR" in_progress)
+
+        if [ -s "$PENDING_FILE" ]; then
+            while IFS= read -r _line || [ -n "$_line" ]; do
+                [[ "$_line" =~ ^https?:// ]] || continue
+                if [[ "$_line" =~ ([?&]list=|/playlist(\?|/)) ]] && ! pl_helper has-url "$PLAYLISTS_FILE" "$_line"; then
+                    pending_pls+=("$_line")
+                fi
+            done < "$PENDING_FILE"
+        fi
+
+        local total_pl=$(( ${#pl_rows[@]} + ${#pending_pls[@]} ))
+        local orph_sum total_g total_f total_b total_h
+        orph_sum=$(pl_helper orphan-summary "$PLAYLISTS_FILE" "$DOWNLOAD_DIR")
+        IFS='|' read -r total_g total_f total_b total_h _ <<< "$orph_sum"
+        total_g=${total_g:-0}
+
+        if [ "$total_pl" -eq 0 ] && [ "$total_g" -eq 0 ]; then
+            [ "$first" -eq 1 ] && echo -e "\n${C_GREEN}✅ Aucun téléchargement inachevé.${C_RESET}\n"
+            return 0
+        fi
+        first=0
+
+        if [ "$total_pl" -gt 0 ] && [ "$total_g" -gt 0 ]; then
+            echo -e "\n${C_YELLOW}${C_BOLD}⏸️  Éléments inachevés détectés :${C_RESET}"
+            echo "  1) 📚 Playlists en cours / interrompues (${total_pl})"
+            echo "  2) 🗂️  Fichiers partiels orphelins (${total_g} vidéo(s), ${total_f} fichier(s) — ${total_h})"
+            local rep
+            read -r -p "Choix (1-2, q/Entrée = retour) : " rep
+            case "$rep" in
+                1) manage_unfinished_playlists ;;
+                2) manage_orphan_parts ;;
+                ""|q|Q) echo ""; return 0 ;;
+                *) echo -e "${C_RED}Choix invalide.${C_RESET}" ;;
+            esac
+            continue
+        fi
+
+        if [ "$total_pl" -gt 0 ]; then
+            manage_unfinished_playlists
+        else
+            manage_orphan_parts
+        fi
+        return 0
+    done
 }
 
 # --- Explication des erreurs (lit $ERR_FILE) ---------------------------------------
 
 explain_error() {
     local f="$ERR_FILE"
-    if grep -qi "Private video" "$f"; then
-        echo -e "👉 Vidéo privée (accès refusé)."
-    elif grep -qiE "Sign in to confirm|age-restricted|confirm your age" "$f"; then
-        echo -e "👉 Connexion requise (âge ou anti-robot) : ajoute un fichier cookies.txt (Options > 9)."
+    if grep -qiE "$DISK_ERR_RE" "$f"; then
+        echo -e "👉 Espace disque saturé : plus assez de place pour écrire."
+        echo -e "   Tu peux transférer puis supprimer des vidéos déjà téléchargées via ${C_BOLD}p > Gérer la playlist${C_RESET} sans les retélécharger."
+    elif grep -qiE "DefaultBtProgressInfoFile|Failed to read from the segment file" "$f"; then
+        echo -e "👉 Fichier de reprise aria2c (.aria2) corrompu ou tronqué."
+        echo -e "   Relance le téléchargement (ou passe par ${C_BOLD}i${C_RESET} pour nettoyer les partiels), ou désactive temporairement le mode Turbo (${C_BOLD}Options > 3${C_RESET})."
+    elif grep -qiE "$COOKIE_DB_ERR_RE" "$f"; then
+        echo -e "👉 Impossible de lire les cookies du navigateur (${COOKIES_BROWSER:-navigateur})."
+        echo -e "   Ferme le navigateur puis réessaie, essaie Firefox, ou utilise un fichier cookies.txt (${C_BOLD}Options > 9${C_RESET})."
+    elif grep -qi "Private video" "$f"; then
+        if has_auth; then
+            echo -e "👉 Vidéo privée : accès refusé même avec la connexion active ($(auth_label))."
+            echo -e "   Soit ton compte n'y a pas accès, soit la session a expiré (${C_BOLD}Options > 9${C_RESET})."
+        else
+            echo -e "👉 Vidéo privée (accès refusé). Si un compte y a accès, connecte-toi via ${C_BOLD}Options > 9${C_RESET} (ou touche ${C_BOLD}o${C_RESET} au menu)."
+        fi
+    elif grep -qiE "Sign in to confirm|age-restricted|confirm your age|members-only|Join this channel|login required|This video is available to this channel" "$f"; then
+        if has_auth; then
+            echo -e "👉 Connexion/autorisation insuffisante même avec $(auth_label) (session expirée ou réservé aux membres -> ${C_BOLD}Options > 9${C_RESET})."
+        else
+            echo -e "👉 Connexion requise (compte, âge, membres ou anti-robot) : configure ton navigateur ou cookies.txt dans ${C_BOLD}Options > 9${C_RESET} (touche ${C_BOLD}o${C_RESET} au menu)."
+        fi
     elif grep -qiE "Failed to resolve|No address associated|Temporary failure in name resolution|Name or service not known" "$f"; then
         echo -e "👉 Adresse du site introuvable (DNS)."
         echo -e "   Soit tu n'as pas Internet, soit le site est bloqué par ton opérateur."
@@ -862,9 +1335,25 @@ preflight_check() {
     echo -e "${C_GREEN}✅ Stockage opérationnel${C_RESET} (${DOWNLOAD_DIR} — libre : ${C_BOLD}${free_space}${C_RESET})"
     command -v aria2c &>/dev/null && echo -e "${C_GREEN}⚡ aria2c détecté : mode turbo disponible${C_RESET}"
     [ "$HAS_IMP" -eq 1 ] && echo -e "${C_GREEN}🕵️  Imitation navigateur disponible (sites protégés)${C_RESET}"
+    has_auth && echo -e "${C_GREEN}🔐 Connexion active ($(auth_label))${C_RESET}"
     echo ""
     write_selector
-    [ "$AUTO" -eq 0 ] && sleep 1
+    write_playlist_helper
+    write_crawler
+    if [ "$AUTO" -eq 0 ]; then
+        local pl_cnt=0 _l orph_sum tg tf tb th
+        while IFS= read -r _l || [ -n "$_l" ]; do
+            [ -n "$_l" ] && pl_cnt=$((pl_cnt + 1))
+        done < <(pl_helper list "$PLAYLISTS_FILE" "$ARCHIVE_FILE" "$DOWNLOAD_DIR" in_progress)
+        [ "$pl_cnt" -gt 0 ] && echo -e "${C_YELLOW}📚 ${pl_cnt} playlist(s) en cours — tape '${C_BOLD}p${C_RESET}${C_YELLOW}' pour reprendre ou gérer${C_RESET}"
+
+        orph_sum=$(pl_helper orphan-summary "$PLAYLISTS_FILE" "$DOWNLOAD_DIR")
+        IFS='|' read -r tg tf tb th _ <<< "$orph_sum"
+        if [ "${tg:-0}" -gt 0 ]; then
+            echo -e "${C_YELLOW}⏸️  ${tg} téléchargement(s) inachevé(s) (${tf} fichiers, ${th}) — tape '${C_BOLD}i${C_RESET}${C_YELLOW}' pour gérer ou nettoyer${C_RESET}"
+        fi
+        sleep 1
+    fi
 }
 
 # ==============================================================================
@@ -1256,6 +1745,1815 @@ helper() {
     "$PYTHON_BIN" -I "$SELECTOR_PY" "$@" 2>/dev/null
 }
 
+write_playlist_helper() {
+    cat > "$PLAYLIST_PY" <<'PYEOF'
+import json
+import os
+import re
+import struct
+import sys
+import time
+
+SIDECAR_EXTS = {
+    ".vtt", ".srt", ".ass", ".lrc", ".jpg", ".jpeg", ".png", ".webp",
+    ".description", ".json"
+}
+
+
+def clean(s):
+    return str(s if s is not None else "").replace("\n", " ").replace("|", "/").strip()
+
+
+def human(b):
+    if not b or b <= 0:
+        return "0 Mo"
+    mb = b / 1048576.0
+    if mb >= 1024:
+        return "%.1f Go" % (mb / 1024.0)
+    if mb >= 10:
+        return "%d Mo" % int(mb)
+    return "%.1f Mo" % mb
+
+
+def human_precise(b):
+    if not b or b <= 0:
+        return "0 o"
+    if b < 1024:
+        return "%d o" % int(b)
+    if b < 1048576:
+        return "%d Ko" % max(1, int(round(b / 1024.0)))
+    mb = b / 1048576.0
+    if mb >= 1024:
+        return "%.1f Go" % (mb / 1024.0)
+    if mb >= 10:
+        return "%d Mo" % int(mb)
+    return "%.1f Mo" % mb
+
+
+def load_store(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+            return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_store(path, data):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def normalize_ie(ie):
+    s = str(ie or "").strip().lower()
+    if s == "youtubetab":
+        return "youtube"
+    return s
+
+
+def load_archive(path):
+    pairs = set()
+    id_map = {}
+    lines = []
+    if not path or not os.path.isfile(path):
+        return pairs, id_map, lines
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                lines.append(line)
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                parts = stripped.split(None, 1)
+                if len(parts) == 2:
+                    ie, vid = parts[0].lower(), parts[1].strip()
+                    if vid:
+                        pairs.add((ie, vid))
+                        id_map.setdefault(vid, set()).add(ie)
+    except Exception:
+        pass
+    return pairs, id_map, lines
+
+
+def is_archived(ie, vid, pairs, id_map):
+    if not vid:
+        return False
+    nie = normalize_ie(ie)
+    if nie:
+        return (nie, vid) in pairs
+    return vid in id_map
+
+
+def add_to_archive(path, ie_vid_list):
+    pairs, id_map, lines = load_archive(path)
+    to_add = []
+    for ie, vid in ie_vid_list:
+        vid = str(vid or "").strip()
+        nie = normalize_ie(ie)
+        if not vid or not nie:
+            continue
+        if (nie, vid) not in pairs:
+            pairs.add((nie, vid))
+            id_map.setdefault(vid, set()).add(nie)
+            to_add.append("%s %s\n" % (nie, vid))
+    if not to_add:
+        return 0
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] = lines[-1] + "\n"
+    lines.extend(to_add)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.writelines(lines)
+    os.replace(tmp, path)
+    return len(to_add)
+
+
+def remove_from_archive(path, ie_vid_list):
+    if not path or not os.path.isfile(path):
+        return 0
+    target_pairs = set()
+    target_ids_any = set()
+    for ie, vid in ie_vid_list:
+        vid = str(vid or "").strip()
+        nie = normalize_ie(ie)
+        if not vid:
+            continue
+        if nie:
+            target_pairs.add((nie, vid))
+        else:
+            target_ids_any.add(vid)
+    if not target_pairs and not target_ids_any:
+        return 0
+    _, _, lines = load_archive(path)
+    kept = []
+    removed = 0
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            parts = stripped.split(None, 1)
+            if len(parts) == 2:
+                ie, vid = parts[0].lower(), parts[1].strip()
+                if (ie, vid) in target_pairs or vid in target_ids_any:
+                    removed += 1
+                    continue
+        kept.append(line)
+    if removed > 0:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.writelines(kept)
+        os.replace(tmp, path)
+    return removed
+
+
+def parse_indices(spec, max_n):
+    if not spec or max_n <= 0:
+        return []
+    chosen = set()
+    for raw_tok in str(spec).split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        if re.fullmatch(r"\d+", tok):
+            idx = int(tok)
+            if 1 <= idx <= max_n:
+                chosen.add(idx)
+            continue
+        m_dash = re.fullmatch(r"(\d+)-(\d+)", tok)
+        if m_dash:
+            a, b = int(m_dash.group(1)), int(m_dash.group(2))
+            lo, hi = (a, b) if a <= b else (b, a)
+            for idx in range(max(1, lo), min(max_n, hi) + 1):
+                chosen.add(idx)
+            continue
+        m_slice = re.fullmatch(r"(\d*):(\d*)(?::(-?\d+))?", tok)
+        if m_slice:
+            s_str, e_str, step_str = m_slice.group(1), m_slice.group(2), m_slice.group(3)
+            step = int(step_str) if step_str else 1
+            if step == 0:
+                continue
+            if step > 0:
+                start = int(s_str) if s_str else 1
+                stop = int(e_str) if e_str else max_n
+                for idx in range(max(1, start), min(max_n, stop) + 1, step):
+                    chosen.add(idx)
+            else:
+                start = int(s_str) if s_str else max_n
+                stop = int(e_str) if e_str else 1
+                for idx in range(min(max_n, start), max(1, stop) - 1, step):
+                    chosen.add(idx)
+    return sorted(chosen)
+
+
+def format_ranges(indices):
+    if not indices:
+        return ""
+    nums = sorted(set(indices))
+    parts = []
+    start = prev = nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+        else:
+            parts.append(str(start) if start == prev else "%d:%d" % (start, prev))
+            start = prev = n
+    parts.append(str(start) if start == prev else "%d:%d" % (start, prev))
+    return ",".join(parts)
+
+
+def extract_id(fname):
+    m = re.search(r"\[([^\[\]]+)\](?=[^\[\]]*$)", fname)
+    return m.group(1).strip() if m else ""
+
+
+def scan_download_files(download_dir, folder=""):
+    completed = {}
+    sidecars = {}
+    partials = {}
+    seen_paths = set()
+
+    roots = []
+    if download_dir and os.path.isdir(download_dir):
+        roots.append((download_dir, 3))
+    if folder and os.path.isdir(folder):
+        roots.append((folder, 2))
+
+    for root, max_depth in roots:
+        root_real = os.path.realpath(root)
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel = os.path.relpath(dirpath, root)
+            depth = 0 if rel == "." else rel.count(os.sep) + 1
+            if depth >= max_depth:
+                dirnames[:] = []
+            for fname in filenames:
+                fpath = os.path.join(dirpath, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                rpath = os.path.realpath(fpath)
+                if rpath in seen_paths:
+                    continue
+                seen_paths.add(rpath)
+                vid = extract_id(fname)
+                if not vid:
+                    continue
+                try:
+                    sz = os.path.getsize(fpath)
+                except OSError:
+                    sz = 0
+                lower = fname.lower()
+                if lower.endswith((".part", ".aria2", ".ytdl")) or ".part-frag" in lower:
+                    partials.setdefault(vid, []).append((fpath, sz))
+                else:
+                    ext = os.path.splitext(lower)[1]
+                    if ext in SIDECAR_EXTS:
+                        sidecars.setdefault(vid, []).append((fpath, sz))
+                    else:
+                        completed.setdefault(vid, []).append((fpath, sz))
+    return completed, sidecars, partials
+
+
+def target_entries(pl):
+    entries = pl.get("entries") or []
+    items = str(pl.get("items") or "").strip()
+    if not items:
+        return entries
+    idx_set = set(parse_indices(items, len(entries)))
+    return [e for e in entries if e.get("idx") in idx_set]
+
+
+def compute_stats(pl, pairs, id_map, completed, partials):
+    all_entries = pl.get("entries") or []
+    t_entries = target_entries(pl)
+    archived = 0
+    on_disk = 0
+    transferred = 0
+    remaining = 0
+    part_count = 0
+    disk_bytes = 0
+    part_bytes = 0
+    seen_ids = set()
+
+    for e in t_entries:
+        vid = e.get("id") or ""
+        ie = e.get("ie") or ""
+        arch = is_archived(ie, vid, pairs, id_map)
+        cfiles = completed.get(vid, [])
+        pfiles = partials.get(vid, [])
+        if arch:
+            archived += 1
+        else:
+            remaining += 1
+        if cfiles:
+            on_disk += 1
+            if vid not in seen_ids:
+                disk_bytes += sum(sz for _, sz in cfiles)
+        elif arch:
+            transferred += 1
+        if pfiles:
+            part_count += 1
+            if vid not in seen_ids:
+                part_bytes += sum(sz for _, sz in pfiles)
+        seen_ids.add(vid)
+
+    return {
+        "total": len(all_entries),
+        "target": len(t_entries),
+        "archived": archived,
+        "on_disk": on_disk,
+        "transferred": transferred,
+        "remaining": remaining,
+        "part_count": part_count,
+        "disk_bytes": disk_bytes,
+        "part_bytes": part_bytes,
+    }
+
+
+def cmd_upsert(args):
+    store_path, info_path, url, profile, items, kind, status, folder = args[:8]
+    with open(info_path, encoding="utf-8") as fh:
+        d = json.load(fh)
+    if not isinstance(d, dict):
+        sys.exit(1)
+
+    playlist_id = clean(d.get("id") or "")
+    title = clean(d.get("title") or "Playlist")
+    root_ie = normalize_ie(d.get("ie_key") or d.get("extractor_key") or d.get("extractor") or "")
+    wurl = str(d.get("webpage_url") or "").strip()
+    pl_url = wurl if wurl.startswith(("http://", "https://")) else url
+
+    entries = []
+    for i, e in enumerate(d.get("entries") or [], 1):
+        if not isinstance(e, dict):
+            continue
+        vid = str(e.get("id") or "").strip()
+        if not vid:
+            continue
+        e_ie = normalize_ie(e.get("ie_key") or e.get("extractor_key") or e.get("extractor") or root_ie)
+        etitle = clean(e.get("title") or vid)
+        entries.append({"idx": i, "id": vid, "ie": e_ie, "title": etitle})
+
+    key = ("%s:%s" % (root_ie, playlist_id)) if (playlist_id and playlist_id != "NA" and root_ie) else (playlist_id if (playlist_id and playlist_id != "NA") else pl_url)
+    store = load_store(store_path)
+    prev = store.get(key) or {}
+    now = int(time.time())
+
+    store[key] = {
+        "url": pl_url,
+        "title": title,
+        "profile": profile or prev.get("profile") or "max",
+        "items": items,
+        "kind": kind or prev.get("kind") or "video",
+        "status": status or prev.get("status") or "in_progress",
+        "folder": folder or prev.get("folder") or "",
+        "entries": entries if entries else (prev.get("entries") or []),
+        "created_at": prev.get("created_at") or now,
+        "updated_at": now,
+    }
+    save_store(store_path, store)
+    print(key)
+
+
+def cmd_set_meta(args):
+    store_path, key, field, value = args[:4]
+    store = load_store(store_path)
+    pl = store.get(key)
+    if not pl:
+        return
+    if field == "folder_from_outfile":
+        if os.path.isfile(value):
+            last_line = ""
+            with open(value, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if s:
+                        last_line = s
+            if last_line:
+                pl["folder"] = os.path.dirname(os.path.abspath(last_line))
+    elif field in ("status", "folder", "profile", "items", "kind", "title", "url"):
+        pl[field] = value
+    pl["updated_at"] = int(time.time())
+    save_store(store_path, store)
+
+
+def cmd_remove(args):
+    store_path, key = args[:2]
+    store = load_store(store_path)
+    if key in store:
+        del store[key]
+        save_store(store_path, store)
+
+
+def cmd_list(args):
+    store_path, archive_path, download_dir = args[:3]
+    flt = args[3] if len(args) > 3 else "all"
+    store = load_store(store_path)
+    pairs, id_map, _ = load_archive(archive_path)
+
+    rows = []
+    for key, pl in store.items():
+        if not isinstance(pl, dict):
+            continue
+        completed, _, partials = scan_download_files(download_dir, pl.get("folder", ""))
+        st = compute_stats(pl, pairs, id_map, completed, partials)
+        status = pl.get("status") or "in_progress"
+        if flt == "in_progress":
+            if status != "in_progress":
+                continue
+            if st["remaining"] <= 0 and st["part_count"] <= 0:
+                continue
+        rows.append((
+            0 if status == "in_progress" else 1,
+            -int(pl.get("updated_at") or 0),
+            key,
+            pl,
+            st,
+        ))
+
+    rows.sort(key=lambda r: (r[0], r[1]))
+    for _, _, key, pl, st in rows:
+        print("|".join([
+            clean(key),
+            clean(pl.get("status") or "in_progress"),
+            clean(pl.get("title") or "Playlist"),
+            clean(pl.get("profile") or "max"),
+            clean(pl.get("items") or ""),
+            str(st["total"]),
+            str(st["target"]),
+            str(st["archived"]),
+            str(st["on_disk"]),
+            str(st["transferred"]),
+            str(st["remaining"]),
+            str(st["part_count"]),
+            human(st["disk_bytes"]),
+            human(st["part_bytes"]),
+            clean(pl.get("url") or ""),
+        ]))
+
+
+def cmd_get(args):
+    store_path, key = args[:2]
+    store = load_store(store_path)
+    pl = store.get(key)
+    if not pl:
+        sys.exit(1)
+    vals = [
+        pl.get("url") or "",
+        clean(pl.get("title") or "Playlist"),
+        pl.get("profile") or "max",
+        pl.get("items") or "",
+        pl.get("kind") or "video",
+        pl.get("status") or "in_progress",
+        pl.get("folder") or "",
+        str(len(pl.get("entries") or [])),
+    ]
+    for v in vals:
+        print(str(v).replace("\n", " "))
+
+
+def cmd_entries_status(args):
+    store_path, key, archive_path, download_dir = args[:4]
+    flt = args[4] if len(args) > 4 else "all"
+    store = load_store(store_path)
+    pl = store.get(key)
+    if not pl:
+        sys.exit(1)
+    pairs, id_map, _ = load_archive(archive_path)
+    completed, _, partials = scan_download_files(download_dir, pl.get("folder", ""))
+
+    for e in target_entries(pl):
+        vid = e.get("id") or ""
+        ie = e.get("ie") or ""
+        arch = is_archived(ie, vid, pairs, id_map)
+        cfiles = completed.get(vid, [])
+        pfiles = partials.get(vid, [])
+        if cfiles:
+            state = "disk" if arch else "disk_unarchived"
+            sz = sum(s for _, s in cfiles)
+        elif pfiles:
+            state = "partial"
+            sz = sum(s for _, s in pfiles)
+        elif arch:
+            state = "transferred"
+            sz = 0
+        else:
+            state = "pending"
+            sz = 0
+
+        if flt == "disk" and state not in ("disk", "disk_unarchived"):
+            continue
+        elif flt == "remaining" and arch:
+            continue
+        elif flt == "archived" and not arch:
+            continue
+        elif flt == "partial" and state != "partial":
+            continue
+
+        print("%d|%s|%s|%s|%s" % (
+            int(e.get("idx") or 0),
+            state,
+            human(sz) if sz > 0 else "-",
+            clean(vid),
+            clean(e.get("title") or vid),
+        ))
+
+
+def cmd_preview_info(args):
+    info_path, archive_path = args[:2]
+    with open(info_path, encoding="utf-8") as fh:
+        d = json.load(fh)
+    if not isinstance(d, dict):
+        sys.exit(1)
+    pairs, id_map, _ = load_archive(archive_path)
+    root_ie = normalize_ie(d.get("ie_key") or d.get("extractor_key") or d.get("extractor") or "")
+    rows = []
+    archived_cnt = 0
+    for i, e in enumerate(d.get("entries") or [], 1):
+        if not isinstance(e, dict):
+            continue
+        vid = str(e.get("id") or "").strip()
+        e_ie = normalize_ie(e.get("ie_key") or e.get("extractor_key") or e.get("extractor") or root_ie)
+        arch = 1 if (vid and is_archived(e_ie, vid, pairs, id_map)) else 0
+        if arch:
+            archived_cnt += 1
+        title = clean(e.get("title") or vid or e.get("url") or "")
+        rows.append((i, arch, title))
+    total = len(rows)
+    print("%d|%d|%d" % (total, archived_cnt, total - archived_cnt))
+    for i, arch, title in rows:
+        print("%d|%d|%s" % (i, arch, title))
+
+
+def _strip_part_name(fname):
+    s = fname
+    s = re.sub(r"\.(?:aria2|ytdl)$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\.part(?:-frag\d*)?(?:\.part)?$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?:\.f[0-9A-Za-z_-]+|\.temp)(?:\.[a-z0-9]{2,5})?$", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\.(?:mp4|mkv|webm|m4a|mp3|opus|ts|flv|mov|aac|ogg|wav)$", "", s, flags=re.IGNORECASE)
+    return s
+
+
+def _scan_orphan_groups(store_path, download_dir):
+    store = load_store(store_path)
+    active_ids = set()
+    for pl in store.values():
+        if not isinstance(pl, dict):
+            continue
+        if (pl.get("status") or "in_progress") != "in_progress":
+            continue
+        for e in pl.get("entries") or []:
+            vid = e.get("id")
+            if vid:
+                active_ids.add(vid)
+
+    if not download_dir or not os.path.isdir(download_dir):
+        return []
+
+    groups = {}
+    seen_paths = set()
+    for dirpath, dirnames, filenames in os.walk(download_dir):
+        rel = os.path.relpath(dirpath, download_dir)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth >= 3:
+            dirnames[:] = []
+        for fname in filenames:
+            lower = fname.lower()
+            if not (lower.endswith((".part", ".aria2", ".ytdl")) or ".part-frag" in lower):
+                continue
+            fpath = os.path.join(dirpath, fname)
+            if not os.path.isfile(fpath):
+                continue
+            rpath = os.path.realpath(fpath)
+            if rpath in seen_paths:
+                continue
+            seen_paths.add(rpath)
+
+            vid = extract_id(fname)
+            if vid and vid in active_ids:
+                continue
+
+            base_name = _strip_part_name(fname)
+            key = ("id:" + vid) if vid else ("path:" + os.path.join(dirpath, base_name))
+            try:
+                sz = os.path.getsize(fpath)
+            except OSError:
+                sz = 0
+            is_ctrl = lower.endswith((".aria2", ".ytdl"))
+            data_sz = 0 if is_ctrl else sz
+
+            g = groups.get(key)
+            if g is None:
+                g = {
+                    "key": key,
+                    "vid": vid,
+                    "name": base_name or fname,
+                    "from_part": not is_ctrl,
+                    "files": [],
+                    "total_bytes": 0,
+                    "data_bytes": 0,
+                }
+                groups[key] = g
+            elif not is_ctrl and not g["from_part"] and base_name:
+                g["name"] = base_name
+                g["from_part"] = True
+
+            g["files"].append((fpath, sz))
+            g["total_bytes"] += sz
+            g["data_bytes"] += data_sz
+
+    res = list(groups.values())
+    res.sort(key=lambda g: (-g["data_bytes"], -g["total_bytes"], g["name"].lower()))
+    return res
+
+
+def _filter_orphan_groups(groups, flt):
+    if flt == "nonempty":
+        return [g for g in groups if g["data_bytes"] > 0]
+    if flt == "empty":
+        return [g for g in groups if g["data_bytes"] == 0]
+    return groups
+
+
+def cmd_orphan_summary(args):
+    store_path, download_dir = args[:2]
+    groups = _scan_orphan_groups(store_path, download_dir)
+    total_groups = len(groups)
+    total_files = sum(len(g["files"]) for g in groups)
+    total_bytes = sum(g["total_bytes"] for g in groups)
+    empty = [g for g in groups if g["data_bytes"] == 0]
+    nonempty = [g for g in groups if g["data_bytes"] > 0]
+    empty_files = sum(len(g["files"]) for g in empty)
+    nonempty_files = sum(len(g["files"]) for g in nonempty)
+    nonempty_bytes = sum(g["data_bytes"] for g in nonempty)
+    print("%d|%d|%d|%s|%d|%d|%d|%d|%d|%s" % (
+        total_groups,
+        total_files,
+        total_bytes,
+        human_precise(total_bytes),
+        len(empty),
+        empty_files,
+        len(nonempty),
+        nonempty_files,
+        nonempty_bytes,
+        human_precise(nonempty_bytes),
+    ))
+
+
+def cmd_orphan_list(args):
+    store_path, download_dir = args[:2]
+    flt = args[2] if len(args) > 2 else "all"
+    groups = _filter_orphan_groups(_scan_orphan_groups(store_path, download_dir), flt)
+    for idx, g in enumerate(groups, 1):
+        print("%d|%s|%s|%d|%d|%s|%s" % (
+            idx,
+            clean(g["key"]),
+            clean(g["vid"]),
+            len(g["files"]),
+            g["data_bytes"],
+            human_precise(g["data_bytes"]),
+            clean(g["name"]),
+        ))
+
+
+def cmd_orphan_clean(args):
+    store_path, download_dir, mode = args[:3]
+    target = args[3] if len(args) > 3 else ""
+    flt = args[4] if len(args) > 4 else "all"
+    groups = _scan_orphan_groups(store_path, download_dir)
+
+    if mode == "empty":
+        sel = [g for g in groups if g["data_bytes"] == 0]
+    elif mode == "all":
+        sel = groups
+    elif mode == "group":
+        sel = [g for g in groups if g["key"] == target]
+    elif mode == "indices":
+        filtered = _filter_orphan_groups(groups, flt)
+        idx_set = set(parse_indices(target, len(filtered)))
+        sel = [g for i, g in enumerate(filtered, 1) if i in idx_set]
+    else:
+        sel = []
+
+    seen = set()
+    del_files = 0
+    freed_bytes = 0
+    del_groups = 0
+    for g in sel:
+        g_deleted = False
+        for fpath, sz in g["files"]:
+            rpath = os.path.realpath(fpath)
+            if rpath in seen:
+                continue
+            seen.add(rpath)
+            try:
+                os.remove(fpath)
+                del_files += 1
+                freed_bytes += sz
+                g_deleted = True
+            except OSError:
+                pass
+        if g_deleted:
+            del_groups += 1
+
+    print("%d|%d|%s" % (del_groups, del_files, human_precise(freed_bytes)))
+
+
+def _is_valid_aria2_ctrl(ctrl_path):
+    try:
+        with open(ctrl_path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return False
+    n = len(data)
+    if n < 38:
+        return False
+    ver = struct.unpack_from(">H", data, 0)[0]
+    if ver not in (0, 1):
+        return False
+    off = 2
+    if ver == 1:
+        ext = struct.unpack_from(">I", data, off)[0]
+        off += 4
+    else:
+        ext = 0
+    if off + 4 > n:
+        return False
+    ih_len = struct.unpack_from(">I", data, off)[0]
+    off += 4
+    if ih_len > 64 or off + ih_len > n:
+        return False
+    off += ih_len
+    if off + 24 > n:
+        return False
+    piece_len, total_len, upload_len, bf_len = struct.unpack_from(">IQQI", data, off)
+    off += 24
+    if piece_len <= 0 or off + bf_len > n:
+        return False
+    if total_len > 0:
+        num_pieces = (total_len + piece_len - 1) // piece_len
+        expected_bf = (num_pieces + 7) // 8
+        if bf_len != expected_bf:
+            return False
+    off += bf_len
+    if off + 4 > n:
+        return False
+    num_inflight = struct.unpack_from(">I", data, off)[0]
+    off += 4
+    if num_inflight > (n - off) // 12:
+        return False
+    for _ in range(num_inflight):
+        if off + 12 > n:
+            return False
+        _, _, pbf_len = struct.unpack_from(">III", data, off)
+        off += 12
+        if off + pbf_len > n:
+            return False
+        off += pbf_len
+    return (off == n) if ext == 0 else (off <= n)
+
+
+def cmd_repair_aria2(args):
+    download_dir = args[0] if args else ""
+    if not download_dir or not os.path.isdir(download_dir):
+        print("0|0|0 o")
+        return
+    repaired_ctrl = 0
+    removed_parts = 0
+    freed_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(download_dir):
+        rel = os.path.relpath(dirpath, download_dir)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth >= 3:
+            dirnames[:] = []
+        for fname in filenames:
+            if not fname.lower().endswith(".aria2"):
+                continue
+            fpath = os.path.join(dirpath, fname)
+            if not os.path.isfile(fpath):
+                continue
+            target_path = fpath[:-6]
+            target_exists = os.path.isfile(target_path)
+            try:
+                target_size = os.path.getsize(target_path) if target_exists else 0
+            except OSError:
+                target_size = 0
+            ctrl_valid = _is_valid_aria2_ctrl(fpath)
+            if (not ctrl_valid) or (not target_exists) or (target_size == 0):
+                try:
+                    csz = os.path.getsize(fpath)
+                except OSError:
+                    csz = 0
+                try:
+                    os.remove(fpath)
+                    repaired_ctrl += 1
+                    freed_bytes += csz
+                except OSError:
+                    pass
+                tlower = target_path.lower()
+                if target_exists and (target_size == 0 or tlower.endswith(".part") or ".part-frag" in tlower):
+                    try:
+                        os.remove(target_path)
+                        removed_parts += 1
+                        freed_bytes += target_size
+                    except OSError:
+                        pass
+    print("%d|%d|%s" % (repaired_ctrl, removed_parts, human_precise(freed_bytes)))
+
+
+def cmd_orphan_parts(args):
+    store_path, download_dir = args[:2]
+    store = load_store(store_path)
+    active_ids = set()
+    for pl in store.values():
+        if not isinstance(pl, dict):
+            continue
+        if (pl.get("status") or "in_progress") != "in_progress":
+            continue
+        for e in pl.get("entries") or []:
+            vid = e.get("id")
+            if vid:
+                active_ids.add(vid)
+
+    if not download_dir or not os.path.isdir(download_dir):
+        return
+    for dirpath, dirnames, filenames in os.walk(download_dir):
+        rel = os.path.relpath(dirpath, download_dir)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth >= 3:
+            dirnames[:] = []
+        for fname in filenames:
+            if not fname.endswith(".part"):
+                continue
+            vid = extract_id(fname)
+            if vid and vid in active_ids:
+                continue
+            print(os.path.join(dirpath, fname))
+
+
+def _collect_delete_targets(pl, pairs, id_map, completed, partials, spec):
+    entries = pl.get("entries") or []
+    files = []
+    seen = set()
+    to_archive = []
+
+    if spec == "partials":
+        for e in entries:
+            vid = e.get("id") or ""
+            for fpath, sz in partials.get(vid, []):
+                rpath = os.path.realpath(fpath)
+                if rpath not in seen:
+                    seen.add(rpath)
+                    files.append((fpath, sz))
+        return files, []
+
+    if spec == "all_disk":
+        sel_entries = entries
+    else:
+        idx_set = set(parse_indices(spec, len(entries)))
+        sel_entries = [e for e in entries if e.get("idx") in idx_set]
+
+    for e in sel_entries:
+        vid = e.get("id") or ""
+        ie = e.get("ie") or ""
+        cfiles = completed.get(vid, [])
+        if not cfiles:
+            continue
+        added_any = False
+        for fpath, sz in cfiles:
+            rpath = os.path.realpath(fpath)
+            if rpath not in seen:
+                seen.add(rpath)
+                files.append((fpath, sz))
+                added_any = True
+        if added_any and not is_archived(ie, vid, pairs, id_map):
+            to_archive.append((ie, vid))
+
+    return files, to_archive
+
+
+def cmd_delete_plan(args):
+    store_path, key, archive_path, download_dir, spec = args[:5]
+    store = load_store(store_path)
+    pl = store.get(key)
+    if not pl:
+        sys.exit(1)
+    pairs, id_map, _ = load_archive(archive_path)
+    completed, _, partials = scan_download_files(download_dir, pl.get("folder", ""))
+    files, to_archive = _collect_delete_targets(pl, pairs, id_map, completed, partials, spec)
+    total_sz = sum(sz for _, sz in files)
+    print("%d|%s|%d" % (len(files), human(total_sz), len(to_archive)))
+    for fpath, _ in files[:15]:
+        print(clean(os.path.basename(fpath)))
+
+
+def cmd_delete_exec(args):
+    store_path, key, archive_path, download_dir, spec = args[:5]
+    store = load_store(store_path)
+    pl = store.get(key)
+    if not pl:
+        sys.exit(1)
+    pairs, id_map, _ = load_archive(archive_path)
+    completed, _, partials = scan_download_files(download_dir, pl.get("folder", ""))
+    files, to_archive = _collect_delete_targets(pl, pairs, id_map, completed, partials, spec)
+
+    archived_added = 0
+    if spec != "partials" and to_archive:
+        archived_added = add_to_archive(archive_path, to_archive)
+
+    deleted_count = 0
+    freed_bytes = 0
+    for fpath, sz in files:
+        try:
+            os.remove(fpath)
+            deleted_count += 1
+            freed_bytes += sz
+        except OSError:
+            pass
+
+    pl["updated_at"] = int(time.time())
+    save_store(store_path, store)
+    print("%d|%s|%d" % (deleted_count, human(freed_bytes), archived_added))
+
+
+def cmd_mark_archive(args):
+    store_path, key, archive_path, _download_dir, spec, action = args[:6]
+    store = load_store(store_path)
+    pl = store.get(key)
+    if not pl:
+        sys.exit(1)
+    entries = pl.get("entries") or []
+    if spec == "all":
+        sel_entries = target_entries(pl)
+    else:
+        idx_set = set(parse_indices(spec, len(entries)))
+        sel_entries = [e for e in entries if e.get("idx") in idx_set]
+
+    ie_vids = [(e.get("ie") or "", e.get("id") or "") for e in sel_entries if e.get("id")]
+    if action == "add":
+        changed = add_to_archive(archive_path, ie_vids)
+    else:
+        changed = remove_from_archive(archive_path, ie_vids)
+    print("%d|%d" % (changed, len(ie_vids)))
+
+
+def cmd_next_batch(args):
+    store_path, key, archive_path, count_str = args[:4]
+    count = int(count_str)
+    store = load_store(store_path)
+    pl = store.get(key)
+    if not pl or count <= 0:
+        return
+    pairs, id_map, _ = load_archive(archive_path)
+    picked = []
+    for e in target_entries(pl):
+        if not is_archived(e.get("ie") or "", e.get("id") or "", pairs, id_map):
+            picked.append(int(e.get("idx") or 0))
+            if len(picked) >= count:
+                break
+    print(format_ranges([i for i in picked if i > 0]))
+
+
+def cmd_sync_status(args):
+    store_path, key, archive_path = args[:3]
+    store = load_store(store_path)
+    pl = store.get(key)
+    if not pl:
+        sys.exit(1)
+    pairs, id_map, _ = load_archive(archive_path)
+    t_entries = target_entries(pl)
+    target = len(t_entries)
+    archived = sum(1 for e in t_entries if is_archived(e.get("ie") or "", e.get("id") or "", pairs, id_map))
+    remaining = target - archived
+    pl["status"] = "completed" if (target > 0 and remaining == 0) else "in_progress"
+    pl["updated_at"] = int(time.time())
+    save_store(store_path, store)
+    print("%d|%d|%d" % (archived, remaining, target))
+
+
+def cmd_has_url(args):
+    store_path, url = args[:2]
+    store = load_store(store_path)
+    for pl in store.values():
+        if isinstance(pl, dict) and pl.get("url") == url:
+            sys.exit(0)
+    sys.exit(1)
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(1)
+    cmd, args = sys.argv[1], sys.argv[2:]
+    dispatch = {
+        "upsert": cmd_upsert,
+        "set-meta": cmd_set_meta,
+        "remove": cmd_remove,
+        "list": cmd_list,
+        "get": cmd_get,
+        "entries-status": cmd_entries_status,
+        "preview-info": cmd_preview_info,
+        "orphan-parts": cmd_orphan_parts,
+        "orphan-summary": cmd_orphan_summary,
+        "orphan-list": cmd_orphan_list,
+        "orphan-clean": cmd_orphan_clean,
+        "repair-aria2": cmd_repair_aria2,
+        "delete-plan": cmd_delete_plan,
+        "delete-exec": cmd_delete_exec,
+        "mark-archive": cmd_mark_archive,
+        "next-batch": cmd_next_batch,
+        "sync-status": cmd_sync_status,
+        "has-url": cmd_has_url,
+    }
+    fn = dispatch.get(cmd)
+    if not fn:
+        sys.exit(1)
+    fn(args)
+
+
+main()
+PYEOF
+}
+
+pl_helper() {
+    [ -n "$PYTHON_BIN" ] || return 1
+    [ -f "$PLAYLIST_PY" ] || write_playlist_helper
+    "$PYTHON_BIN" -I "$PLAYLIST_PY" "$@" 2>/dev/null
+}
+
+write_crawler() {
+    cat > "$CRAWLER_PY" <<'PYEOF'
+from html.parser import HTMLParser
+import http.cookiejar
+import json
+import os
+import re
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+try:
+    from curl_cffi import requests as cffi_requests
+except Exception:
+    cffi_requests = None
+
+STATIC_EXTS = {
+    ".css", ".js", ".mjs", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
+    ".ico", ".pdf", ".zip", ".rar", ".7z", ".tar", ".gz", ".xml", ".rss",
+    ".woff", ".woff2", ".ttf", ".eot", ".otf", ".map", ".json",
+}
+
+BAD_PATH_RE = re.compile(
+    r"/(?:login|signin|sign-in|register|signup|sign-up|logout|contact|privacy|terms|tos|"
+    r"about|faq|dmca|cookie|cookies|help|support|account|profile|settings|search)(?:/|$|\?)",
+    re.IGNORECASE,
+)
+
+VIDEO_HOST_RE = re.compile(
+    r"(?:youtube\.com|youtu\.be|vimeo\.com|dailymotion\.com|rumble\.com|odysee\.com|"
+    r"ok\.ru|vk\.com|streamtape\.|dood\.|mixdrop\.)",
+    re.IGNORECASE,
+)
+
+PAGE_PARAM_NAMES = ("page", "p", "pg", "paged", "page_num", "pagenum", "from")
+PAGE_PATH_RE = re.compile(r"(/(?:page|pages|p)/)(\d+)(/|$)", re.IGNORECASE)
+TRAILING_PAGE_RE = re.compile(r"^((?:/[^/]+)+/)(\d{1,3})(/?)$")
+NEXT_TEXT_RE = re.compile(r"^(?:suivant|page\s+suivante|next|next\s+page|›|»|→|>)$", re.IGNORECASE)
+VIDEO_KW_RE = re.compile(r"(?:video|watch|film|movie|episode|clip|embed|play|stream)", re.IGNORECASE)
+CAT_KW_RE = re.compile(r"(?:categor|tag|genre|author|user|sort|filter|archive|label)", re.IGNORECASE)
+
+
+def clean(s):
+    return str(s if s is not None else "").replace("\n", " ").replace("\r", " ").replace("|", "/").strip()
+
+
+def parse_page_spec(spec):
+    s = str(spec or "").strip().lower()
+    if not s or s == "auto":
+        return True, []
+    out = []
+    seen = set()
+    for part in s.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"^(\d+)\s*[:\-]\s*(\d+)$", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > b:
+                a, b = b, a
+            for n in range(max(1, a), b + 1):
+                if n not in seen:
+                    seen.add(n)
+                    out.append(n)
+                if len(out) >= 100:
+                    return False, out
+        elif part.isdigit():
+            n = int(part)
+            if n >= 1 and n not in seen:
+                seen.add(n)
+                out.append(n)
+                if len(out) >= 100:
+                    return False, out
+    return False, out
+
+
+def parse_indices(spec, max_n):
+    s = str(spec or "").strip().lower()
+    if not s or s == "all":
+        return list(range(1, max_n + 1))
+    out = []
+    seen = set()
+    for part in s.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r"^(\d+)\s*[:\-]\s*(\d+)$", part)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > b:
+                a, b = b, a
+            for n in range(max(1, a), min(max_n, b) + 1):
+                if n not in seen:
+                    seen.add(n)
+                    out.append(n)
+        elif part.isdigit():
+            n = int(part)
+            if 1 <= n <= max_n and n not in seen:
+                seen.add(n)
+                out.append(n)
+    return out
+
+
+def fetch_html(url, cookies_file=""):
+    ua = (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    )
+    jar = None
+    if cookies_file and os.path.isfile(cookies_file):
+        try:
+            jar = http.cookiejar.MozillaCookieJar()
+            jar.load(cookies_file, ignore_discard=True, ignore_expires=True)
+        except Exception:
+            jar = None
+
+    cffi_err = None
+    if cffi_requests is not None:
+        try:
+            cookies_dict = {}
+            if jar is not None:
+                for c in jar:
+                    cookies_dict[c.name] = c.value
+            resp = cffi_requests.get(
+                url,
+                impersonate="chrome",
+                timeout=25,
+                headers={"Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8"},
+                cookies=cookies_dict or None,
+                allow_redirects=True,
+            )
+            if resp.status_code < 400:
+                return resp.text, str(resp.url)
+            cffi_err = RuntimeError("HTTP %d" % resp.status_code)
+        except Exception as exc:
+            cffi_err = exc
+
+    headers = {
+        "User-Agent": ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
+    }
+    req = urllib.request.Request(url, headers=headers)
+    handlers = []
+    if jar is not None:
+        handlers.append(urllib.request.HTTPCookieProcessor(jar))
+    opener = urllib.request.build_opener(*handlers)
+    try:
+        with opener.open(req, timeout=25) as resp:
+            raw = resp.read()
+            charset = "utf-8"
+            ctype = resp.headers.get("Content-Type", "")
+            cm = re.search(r"charset=([^\s;]+)", ctype, re.IGNORECASE)
+            if cm:
+                charset = cm.group(1).strip("\"'")
+            try:
+                text = raw.decode(charset, errors="replace")
+            except Exception:
+                text = raw.decode("utf-8", errors="replace")
+            return text, str(resp.geturl())
+    except Exception as exc:
+        raise (cffi_err or exc)
+
+
+class LinkExtractor(HTMLParser):
+    def __init__(self, base_url):
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.chrome_depth = 0
+        self.in_a = False
+        self.cur_a = None
+        self.links = []
+        self.next_links = []
+        self.iframes = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        ad = dict((k.lower(), v or "") for k, v in attrs)
+        if t in ("nav", "header", "footer", "aside"):
+            self.chrome_depth += 1
+        elif t == "link":
+            rel = ad.get("rel", "").lower().split()
+            href = ad.get("href", "").strip()
+            if "next" in rel and href:
+                absu = urllib.parse.urljoin(self.base_url, href).split("#", 1)[0]
+                self.next_links.append(absu)
+        elif t == "iframe":
+            src = ad.get("src", "").strip()
+            if src:
+                absu = urllib.parse.urljoin(self.base_url, src).split("#", 1)[0]
+                self.iframes.append(absu)
+        elif t == "a":
+            href = ad.get("href", "").strip()
+            if href and not href.startswith(("#", "javascript:", "mailto:", "tel:")):
+                absu = urllib.parse.urljoin(self.base_url, href).split("#", 1)[0]
+                self.in_a = True
+                self.cur_a = {
+                    "url": absu,
+                    "title_attr": ad.get("title", "").strip(),
+                    "aria": ad.get("aria-label", "").strip(),
+                    "rel": ad.get("rel", "").lower(),
+                    "text_parts": [],
+                    "img_alt": "",
+                    "has_img": False,
+                    "in_chrome": self.chrome_depth > 0,
+                }
+        elif t == "img" and self.in_a and self.cur_a is not None:
+            self.cur_a["has_img"] = True
+            alt = ad.get("alt", "").strip()
+            if alt and not self.cur_a["img_alt"]:
+                self.cur_a["img_alt"] = alt
+
+    def handle_data(self, data):
+        if self.in_a and self.cur_a is not None:
+            self.cur_a["text_parts"].append(data)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ("nav", "header", "footer", "aside"):
+            if self.chrome_depth > 0:
+                self.chrome_depth -= 1
+        elif t == "a" and self.in_a and self.cur_a is not None:
+            txt = " ".join(" ".join(self.cur_a["text_parts"]).split()).strip()
+            best_title = txt or self.cur_a["title_attr"] or self.cur_a["aria"] or self.cur_a["img_alt"]
+            self.cur_a["text"] = txt
+            self.cur_a["best_title"] = best_title
+            self.links.append(self.cur_a)
+            self.in_a = False
+            self.cur_a = None
+
+
+def infer_template_from_url(url):
+    if "{page}" in url:
+        return url, "motif {page}", 1
+    p = urllib.parse.urlparse(url)
+    qs = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+    for idx, (k, v) in enumerate(qs):
+        if k.lower() in PAGE_PARAM_NAMES and v.isdigit():
+            parts = []
+            for j, (kj, vj) in enumerate(qs):
+                if j == idx:
+                    parts.append("%s={page}" % urllib.parse.quote(kj, safe=""))
+                else:
+                    parts.append("%s=%s" % (urllib.parse.quote(kj, safe=""), urllib.parse.quote(vj, safe="")))
+            new_q = "&".join(parts)
+            tmpl = urllib.parse.urlunparse((p.scheme, p.netloc, p.path, p.params, new_q, ""))
+            return tmpl, "paramètre ?%s={page}" % k, int(v)
+    m = PAGE_PATH_RE.search(p.path)
+    if m:
+        new_path = p.path[:m.start(2)] + "{page}" + p.path[m.end(2):]
+        tmpl = urllib.parse.urlunparse((p.scheme, p.netloc, new_path, p.params, p.query, ""))
+        return tmpl, "chemin %s{page}" % m.group(1), int(m.group(2))
+    tm = TRAILING_PAGE_RE.match(p.path)
+    if tm and 1 <= int(tm.group(2)) <= 500:
+        new_path = tm.group(1) + "{page}" + tm.group(3)
+        tmpl = urllib.parse.urlunparse((p.scheme, p.netloc, new_path, p.params, p.query, ""))
+        return tmpl, "chemin /.../{page}", int(tm.group(2))
+    return None, "", 1
+
+
+def build_template_from_two(u1, u2):
+    p1 = urllib.parse.urlparse(u1)
+    p2 = urllib.parse.urlparse(u2)
+    if p1.netloc != p2.netloc:
+        return None, ""
+    qs1 = urllib.parse.parse_qsl(p1.query, keep_blank_values=True)
+    qs2 = urllib.parse.parse_qsl(p2.query, keep_blank_values=True)
+    d1 = dict(qs1)
+    for k, v in qs2:
+        if not v.isdigit():
+            continue
+        v1 = d1.get(k)
+        is_next_q = (v1 is not None and v1.isdigit() and int(v) == int(v1) + 1) or (v1 is None and v == "2")
+        if is_next_q:
+            parts = []
+            replaced = False
+            for k1, val1 in qs1:
+                if k1 == k:
+                    parts.append("%s={page}" % urllib.parse.quote(k1, safe=""))
+                    replaced = True
+                else:
+                    parts.append("%s=%s" % (urllib.parse.quote(k1, safe=""), urllib.parse.quote(val1, safe="")))
+            if not replaced:
+                parts.append("%s={page}" % urllib.parse.quote(k, safe=""))
+            tmpl = urllib.parse.urlunparse((p1.scheme, p1.netloc, p1.path, p1.params, "&".join(parts), ""))
+            return tmpl, "paramètre ?%s={page}" % k
+
+    segs1 = [s for s in p1.path.split("/") if s]
+    segs2 = [s for s in p2.path.split("/") if s]
+    trailing = p2.path.endswith("/") and p2.path != "/"
+    if len(segs1) == len(segs2) and len(segs1) >= 1:
+        diffs = [i for i in range(len(segs1)) if segs1[i] != segs2[i]]
+        if len(diffs) == 1:
+            di = diffs[0]
+            s1, s2 = segs1[di], segs2[di]
+            matched_seg = None
+            if s2.isdigit() and ((s1.isdigit() and int(s2) == int(s1) + 1) or s2 == "2"):
+                matched_seg = "{page}"
+            else:
+                m2 = re.match(r"^(.*?)(\d+)$", s2)
+                m1 = re.match(r"^(.*?)(\d+)$", s1)
+                if m2 and (
+                    (m1 and m1.group(1) == m2.group(1) and int(m2.group(2)) == int(m1.group(2)) + 1)
+                    or (m2.group(2) == "2" and m2.group(1).endswith(("-", "_")))
+                ):
+                    matched_seg = m2.group(1) + "{page}"
+            if matched_seg is not None:
+                new_segs = list(segs2)
+                new_segs[di] = matched_seg
+                new_path = "/" + "/".join(new_segs) + ("/" if trailing else "")
+                tmpl = urllib.parse.urlunparse((p1.scheme, p1.netloc, new_path, p1.params, p2.query, ""))
+                return tmpl, "chemin /%s" % new_segs[di]
+    if len(segs2) > len(segs1) and segs2[:len(segs1)] == segs1:
+        extra = segs2[len(segs1):]
+        if "2" in extra:
+            new_extra = ["{page}" if s == "2" else s for s in extra]
+            new_path = "/" + "/".join(segs1 + new_extra) + ("/" if trailing else "")
+            tmpl = urllib.parse.urlunparse((p1.scheme, p1.netloc, new_path, p1.params, p2.query, ""))
+            return tmpl, "chemin /%s" % "/".join(new_extra)
+    return None, ""
+
+
+def detect_pagination_from_page(page1_url, parser, start_page=1):
+    next_num_str = str(start_page + 1)
+    for nu in parser.next_links:
+        tmpl, desc = build_template_from_two(page1_url, nu)
+        if tmpl:
+            return tmpl, nu, "auto (%s)" % desc
+
+    next_cursor = None
+    p1 = urllib.parse.urlparse(page1_url)
+    for a in parser.links:
+        u = a["url"]
+        rel_tokens = a["rel"].split()
+        txt = a["text"]
+        aria = a["aria"]
+        if "next" in rel_tokens or NEXT_TEXT_RE.match(txt) or NEXT_TEXT_RE.match(aria):
+            tmpl, desc = build_template_from_two(page1_url, u)
+            if tmpl:
+                return tmpl, u, "auto (%s)" % desc
+            if next_cursor is None and u != page1_url:
+                next_cursor = u
+        if txt == next_num_str or txt == "2":
+            tmpl, desc = build_template_from_two(page1_url, u)
+            if tmpl:
+                return tmpl, u, "auto (%s)" % desc
+
+    for a in parser.links:
+        u = a["url"]
+        pu = urllib.parse.urlparse(u)
+        if pu.netloc != p1.netloc:
+            continue
+        tmpl, desc = build_template_from_two(page1_url, u)
+        if tmpl and (
+            PAGE_PATH_RE.search(pu.path)
+            or TRAILING_PAGE_RE.match(pu.path)
+            or any(k.lower() in PAGE_PARAM_NAMES for k, _ in urllib.parse.parse_qsl(pu.query))
+        ):
+            return tmpl, u, "auto (%s)" % desc
+
+    if parser.next_links and parser.next_links[0] != page1_url:
+        next_cursor = parser.next_links[0]
+    if next_cursor:
+        return None, next_cursor, "auto (lien suivant)"
+    return None, None, "aucune pagination détectée"
+
+
+def find_next_cursor(cur_url, parser):
+    if parser.next_links:
+        for nu in parser.next_links:
+            if nu != cur_url:
+                return nu
+    for a in parser.links:
+        if "next" in a["rel"].split() or NEXT_TEXT_RE.match(a["text"]) or NEXT_TEXT_RE.match(a["aria"]):
+            if a["url"] != cur_url:
+                return a["url"]
+    return None
+
+
+def build_template_regex(template, start_url):
+    if not template:
+        return None
+    patterns = [re.escape(template).replace(re.escape("{page}"), r"\d+")]
+    pt = urllib.parse.urlparse(template)
+    m = re.match(r"^(.*?)/\{page\}/?$", pt.path)
+    if m:
+        root_path = m.group(1) or "/"
+        root1 = urllib.parse.urlunparse((pt.scheme, pt.netloc, root_path, pt.params, pt.query, ""))
+        root2 = urllib.parse.urlunparse((pt.scheme, pt.netloc, root_path.rstrip("/") + "/", pt.params, pt.query, ""))
+        patterns.append(re.escape(root1))
+        patterns.append(re.escape(root2))
+    if start_url:
+        patterns.append(re.escape(start_url))
+    return re.compile("^(?:" + "|".join(patterns) + ")$")
+
+
+def is_pagination_url(u, cur_url):
+    p = urllib.parse.urlparse(u)
+    pc = urllib.parse.urlparse(cur_url)
+    if p.netloc == pc.netloc:
+        if PAGE_PATH_RE.search(p.path):
+            return True
+        m1 = TRAILING_PAGE_RE.match(p.path)
+        m2 = TRAILING_PAGE_RE.match(pc.path)
+        if m1 and m2 and m1.group(1) == m2.group(1):
+            return True
+        qs = urllib.parse.parse_qsl(p.query, keep_blank_values=True)
+        if p.path.rstrip("/") == pc.path.rstrip("/"):
+            for k, v in qs:
+                if k.lower() in PAGE_PARAM_NAMES and v.isdigit():
+                    return True
+    return False
+
+
+def url_signature(u):
+    p = urllib.parse.urlparse(u)
+    segs = [s for s in p.path.split("/") if s]
+    norm = []
+    for idx, seg in enumerate(segs):
+        if seg.isdigit():
+            norm.append("{num}")
+        elif idx == len(segs) - 1 and (len(segs) >= 2 or "-" in seg or "_" in seg or re.search(r"\d", seg)):
+            norm.append("{slug}")
+        else:
+            norm.append(seg.lower())
+    qkeys = tuple(sorted(set(k.lower() for k, _ in urllib.parse.parse_qsl(p.query, keep_blank_values=True))))
+    return (p.netloc.lower(), "/" + "/".join(norm), qkeys)
+
+
+def collect_from_parser(page_url, page_num, parser, pag_urls, tmpl_re=None):
+    out = []
+    for a in parser.links:
+        u = a["url"]
+        if u == page_url or u in pag_urls:
+            continue
+        if tmpl_re is not None and tmpl_re.match(u):
+            continue
+        p = urllib.parse.urlparse(u)
+        if p.scheme not in ("http", "https"):
+            continue
+        ext = os.path.splitext(p.path.lower())[1]
+        if ext in STATIC_EXTS:
+            continue
+        if BAD_PATH_RE.search(p.path):
+            continue
+        if is_pagination_url(u, page_url):
+            continue
+        if "next" in a["rel"].split() or "prev" in a["rel"].split():
+            continue
+        if NEXT_TEXT_RE.match(a["text"]) or a["text"].isdigit():
+            continue
+        out.append({
+            "url": u,
+            "title": clean(a["best_title"]) or u,
+            "has_img": bool(a["has_img"]),
+            "in_chrome": bool(a["in_chrome"]),
+            "page": page_num,
+            "is_iframe": False,
+        })
+    for ifr in parser.iframes:
+        if VIDEO_HOST_RE.search(ifr):
+            out.append({
+                "url": ifr,
+                "title": "Lecteur intégré (%s)" % urllib.parse.urlparse(ifr).netloc,
+                "has_img": False,
+                "in_chrome": False,
+                "page": page_num,
+                "is_iframe": True,
+            })
+    return out
+
+
+def dedup_items(items):
+    seen = set()
+    res = []
+    for it in items:
+        u = it["url"]
+        if u not in seen:
+            seen.add(u)
+            res.append(it)
+    return res
+
+
+def select_dominant_group(items):
+    if not items:
+        return [], "aucun"
+    groups = {}
+    for it in items:
+        sig = url_signature(it["url"])
+        groups.setdefault(sig, []).append(it)
+
+    best_sig = None
+    best_score = -10**9
+    for sig, grp in groups.items():
+        u_grp = dedup_items(grp)
+        cnt = len(u_grp)
+        img_cnt = sum(1 for x in u_grp if x["has_img"])
+        title_cnt = sum(1 for x in u_grp if x["title"] and x["title"] != x["url"])
+        chrome_cnt = sum(1 for x in u_grp if x["in_chrome"])
+        non_chrome = cnt - chrome_cnt
+        sig_str = "%s %s %s" % (sig[0], sig[1], " ".join(sig[2]))
+        score = cnt * 3 + img_cnt * 4 + title_cnt * 2 + non_chrome * 2 - chrome_cnt * 4
+        if VIDEO_KW_RE.search(sig_str):
+            score += cnt * 4
+        if CAT_KW_RE.search(sig_str):
+            score -= cnt * 3
+        if sig[1] in ("", "/") and not sig[2]:
+            score -= cnt * 4
+        if score > best_score:
+            best_score = score
+            best_sig = sig
+
+    selected = dedup_items(groups[best_sig])
+    q_desc = ("?" + "&".join(best_sig[2])) if best_sig[2] else ""
+    dom_desc = "%s%s (%d liens)" % (best_sig[1] or "/", q_desc, len(selected))
+    return selected, dom_desc
+
+
+def cmd_scan(args):
+    start_url = args[0]
+    page_spec = args[1] if len(args) > 1 else "auto"
+    out_json = args[2]
+    page2_url = args[3] if len(args) > 3 else ""
+    cookies_file = args[4] if len(args) > 4 else ""
+
+    is_auto, req_pages = parse_page_spec(page_spec)
+    template = None
+    pattern_desc = ""
+    start_page = 1
+    had_explicit_tmpl = ("{page}" in start_url)
+
+    if page2_url:
+        template, pattern_desc = build_template_from_two(start_url, page2_url)
+    if template is None:
+        template, pattern_desc, start_page = infer_template_from_url(start_url)
+        if template is not None and not had_explicit_tmpl:
+            had_explicit_tmpl = True
+
+    all_raw = []
+    pages_ok = 0
+    pag_urls = set()
+    prefetched = {}
+    tmpl_re = build_template_regex(template, start_url) if template else None
+
+    def fetch_and_parse(u, pnum):
+        sys.stderr.write("   📄 Page %d : %s\n" % (pnum, u[:75]))
+        sys.stderr.flush()
+        html, final_u = fetch_html(u, cookies_file)
+        parser = LinkExtractor(final_u)
+        parser.feed(html)
+        return final_u, parser
+
+    def sleep_polite(u):
+        host = (urllib.parse.urlparse(u).hostname or "").lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            time.sleep(0.3)
+
+    if template is None:
+        try:
+            u1_final, p1_parser = fetch_and_parse(start_url, 1)
+            prefetched[1] = (u1_final, p1_parser)
+        except Exception as exc:
+            sys.stderr.write("   ❌ Page 1 inaccessible : %s\n" % exc)
+            print("0|0|0|erreur réseau|aucun")
+            return
+        tmpl, next_u, desc = detect_pagination_from_page(u1_final, p1_parser, start_page)
+        if next_u:
+            pag_urls.add(next_u)
+        if tmpl:
+            template = tmpl
+            pattern_desc = desc
+            tmpl_re = build_template_regex(template, start_url)
+        elif next_u:
+            pattern_desc = desc
+            target_pages = list(range(1, 11)) if is_auto else req_pages
+            max_p = max(target_pages) if target_pages else 1
+            cur_num = 1
+            cur_url = u1_final
+            cur_parser = p1_parser
+            while cur_num <= max_p:
+                if cur_num in target_pages:
+                    pages_ok += 1
+                    all_raw.extend(collect_from_parser(cur_url, cur_num, cur_parser, pag_urls, tmpl_re))
+                if cur_num >= max_p:
+                    break
+                nxt = find_next_cursor(cur_url, cur_parser)
+                if not nxt or nxt in pag_urls:
+                    break
+                pag_urls.add(nxt)
+                sleep_polite(nxt)
+                try:
+                    cur_num += 1
+                    cur_url, cur_parser = fetch_and_parse(nxt, cur_num)
+                except Exception as exc:
+                    sys.stderr.write("   ⚠️ Page %d ignorée : %s\n" % (cur_num, exc))
+                    break
+            target_pages = []
+        else:
+            pattern_desc = desc
+            if is_auto or 1 in req_pages:
+                pages_ok = 1
+                all_raw.extend(collect_from_parser(u1_final, 1, p1_parser, pag_urls, tmpl_re))
+    if template is not None:
+        target_pages = list(range(start_page, start_page + 10)) if is_auto else req_pages
+        for idx, pnum in enumerate(target_pages):
+            if pnum in prefetched:
+                u_final, parser = prefetched[pnum]
+            else:
+                if pnum == 1 and not had_explicit_tmpl:
+                    p_url = start_url
+                else:
+                    p_url = template.replace("{page}", str(pnum))
+                if idx > 0:
+                    sleep_polite(p_url)
+                try:
+                    u_final, parser = fetch_and_parse(p_url, pnum)
+                except Exception as exc:
+                    if pnum == 1 and start_page > 1 and "/{page}" in template:
+                        pt = urllib.parse.urlparse(template)
+                        rm = re.match(r"^(.*?)/\{page\}/?$", pt.path)
+                        if rm:
+                            fallback_u = urllib.parse.urlunparse((pt.scheme, pt.netloc, (rm.group(1) or "/") + ("/" if pt.path.endswith("/") else ""), pt.params, pt.query, ""))
+                            try:
+                                u_final, parser = fetch_and_parse(fallback_u, pnum)
+                            except Exception as exc2:
+                                sys.stderr.write("   ⚠️ Page %d arrêt/erreur : %s\n" % (pnum, exc2))
+                                if is_auto:
+                                    break
+                                continue
+                        else:
+                            sys.stderr.write("   ⚠️ Page %d arrêt/erreur : %s\n" % (pnum, exc))
+                            if is_auto:
+                                break
+                            continue
+                    else:
+                        sys.stderr.write("   ⚠️ Page %d arrêt/erreur : %s\n" % (pnum, exc))
+                        if is_auto:
+                            break
+                        continue
+            pages_ok += 1
+            items = collect_from_parser(u_final, pnum, parser, pag_urls, tmpl_re)
+            all_raw.extend(items)
+            if is_auto and not items:
+                break
+
+    all_links = dedup_items(all_raw)
+    selected, dominant_desc = select_dominant_group(all_links)
+    data = {
+        "start_url": start_url,
+        "pages_ok": pages_ok,
+        "pattern_desc": pattern_desc or "aucune",
+        "dominant_desc": dominant_desc,
+        "selected": selected,
+        "all_links": all_links,
+    }
+    parent = os.path.dirname(out_json)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(out_json, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+
+    print("%d|%d|%d|%s|%s" % (
+        pages_ok,
+        len(selected),
+        len(all_links),
+        clean(pattern_desc or "aucune"),
+        clean(dominant_desc),
+    ))
+
+
+def _resolve_source(data, source):
+    if source == "selected":
+        return data.get("selected") or []
+    if source == "all":
+        return data.get("all_links") or []
+    if source.startswith("filter:"):
+        expr = source[7:].strip()
+        items = data.get("all_links") or []
+        if not expr:
+            return data.get("selected") or items
+        tokens = expr.split()
+        out = []
+        for it in items:
+            hay = (it.get("url", "") + " " + it.get("title", "")).lower()
+            ok = True
+            for tok in tokens:
+                if tok.startswith("-") and len(tok) > 1:
+                    if tok[1:].lower() in hay:
+                        ok = False
+                        break
+                else:
+                    if tok.lower() not in hay:
+                        ok = False
+                        break
+            if ok:
+                out.append(it)
+        return out
+    return data.get("selected") or []
+
+
+def _load_catalog(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def cmd_list(args):
+    cat_path = args[0]
+    source = args[1] if len(args) > 1 else "selected"
+    items = _resolve_source(_load_catalog(cat_path), source)
+    for idx, it in enumerate(items, 1):
+        print("%d|%s|%s|%d" % (
+            idx,
+            clean(it.get("url", "")),
+            clean(it.get("title", "")),
+            int(it.get("page", 1)),
+        ))
+
+
+def cmd_export(args):
+    cat_path = args[0]
+    source = args[1] if len(args) > 1 else "selected"
+    spec = args[2] if len(args) > 2 else "all"
+    dest = args[3] if len(args) > 3 else "-"
+    items = _resolve_source(_load_catalog(cat_path), source)
+    idx_set = set(parse_indices(spec, len(items)))
+    chosen = [it.get("url", "") for i, it in enumerate(items, 1) if i in idx_set and it.get("url")]
+    if dest == "-":
+        for u in chosen:
+            print(u)
+    else:
+        parent = os.path.dirname(dest)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as fh:
+            for u in chosen:
+                fh.write(u + "\n")
+        print(len(chosen))
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(1)
+    cmd, args = sys.argv[1], sys.argv[2:]
+    dispatch = {
+        "scan": cmd_scan,
+        "list": cmd_list,
+        "export": cmd_export,
+    }
+    fn = dispatch.get(cmd)
+    if not fn:
+        sys.exit(1)
+    fn(args)
+
+
+main()
+PYEOF
+}
+
+crawler() {
+    [ -n "$PYTHON_BIN" ] || return 1
+    [ -f "$CRAWLER_PY" ] || write_crawler
+    ( cd "$TMP_DIR" && "$PYTHON_BIN" "$CRAWLER_PY" "$@" )
+}
+
 # Le JSON est-il valide ? (en cas d'échec, yt-dlp -J écrit "null")
 info_ok() {
     [ "$(head -c 1 "$INFO_FILE" 2>/dev/null)" = "{" ]
@@ -1268,11 +3566,12 @@ analyze_url() {
     local mode="${1:-detect}"
     local jopts=(-J --no-warnings)
     if [ "$mode" = "detect" ]; then
-        jopts+=(--flat-playlist --yes-playlist)
+        jopts+=(--flat-playlist --yes-playlist --ignore-errors)
     else
         jopts+=(--no-playlist "${PLAYLIST_ITEMS[@]}")
     fi
-    [ -n "$COOKIES_FILE" ] && [ -f "$COOKIES_FILE" ] && jopts+=(--cookies "$COOKIES_FILE")
+    build_auth_opts
+    [ "${#AUTH_OPTS[@]}" -gt 0 ] && jopts+=("${AUTH_OPTS[@]}")
 
     rm -f "$INFO_FILE"
     INFO_URL=""
@@ -1372,25 +3671,46 @@ build_video_chain() {
 detect_multi() {
     PLAYLIST_FLAG="--no-playlist"
     PLAYLIST_ITEMS=()
+    CURRENT_PL_KEY=""
+    PL_HANDLED=0
 
     # Utilise l'analyse déjà faite (analyze_url) : aucune requête supplémentaire
     [ "${META[0]}" = "playlist" ] || return 0
 
-    local titles=() _line
+    local preview=() _line
     while IFS= read -r _line || [ -n "$_line" ]; do
-        [ -n "$_line" ] && titles+=("$_line")
-    done < <(helper entries "$INFO_FILE")
-    local n=${#titles[@]}
-    if [ "$n" -le 1 ]; then
+        [ -n "$_line" ] && preview+=("$_line")
+    done < <(pl_helper preview-info "$INFO_FILE" "$ARCHIVE_FILE")
+
+    local n=0 arch_cnt=0 rem_cnt=0
+    if [ "${#preview[@]}" -gt 0 ]; then
+        IFS='|' read -r n arch_cnt rem_cnt <<< "${preview[0]}"
+    else
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            [ -n "$_line" ] && preview+=("0|0|$_line")
+        done < <(helper entries "$INFO_FILE")
+        n=${#preview[@]}
+        rem_cnt=$n
+        preview=("${n}|0|${n}" "${preview[@]}")
+    fi
+
+    if [ "${n:-0}" -le 1 ]; then
         PLAYLIST_ITEMS=("-I" "1")
         analyze_url single
         return 0
     fi
 
-    echo -e "${C_YELLOW}📑 ${n} vidéos trouvées :${C_RESET}"
-    local i
-    for ((i = 0; i < n && i < 15; i++)); do
-        printf "  %2d. %s\n" $((i + 1)) "${titles[i]:0:60}"
+    if [ "${arch_cnt:-0}" -gt 0 ]; then
+        echo -e "${C_YELLOW}📑 ${n} vidéos trouvées${C_RESET} (${C_GREEN}${arch_cnt} déjà dans l'archive${C_RESET}, ${C_BOLD}${rem_cnt} restante(s)${C_RESET}) :"
+    else
+        echo -e "${C_YELLOW}📑 ${n} vidéos trouvées :${C_RESET}"
+    fi
+
+    local i idx arch title mark
+    for ((i = 1; i < ${#preview[@]} && i <= 15; i++)); do
+        IFS='|' read -r idx arch title <<< "${preview[i]}"
+        [ "${arch:-0}" -eq 1 ] && mark="✅" || mark="⬜"
+        printf "  %2s. %s %s\n" "${idx:-$i}" "$mark" "${title:0:58}"
     done
     [ "$n" -gt 15 ] && echo "  ... et $((n - 15)) autres"
 
@@ -1399,10 +3719,14 @@ detect_multi() {
     echo "2) Tout télécharger ($n vidéos)"
     echo "3) Une plage          (ex : 1:5)"
     echo "4) Des numéros précis (ex : 1,3,7)"
-    read -r -p "Choix (1-4, défaut 1) : " pl_choix
+    echo "5) Gérer cette playlist (supprimer des fichiers / marquer comme transférées)"
+    read -r -p "Choix (1-5, défaut 1) : " pl_choix
 
     case "$pl_choix" in
-        2) PLAYLIST_FLAG="--yes-playlist" ;;
+        2)
+            PLAYLIST_FLAG="--yes-playlist"
+            CURRENT_PL_KEY=$(pl_helper upsert "$PLAYLISTS_FILE" "$INFO_FILE" "$url" "" "" "video" "in_progress" "")
+            ;;
         3|4)
             local sel
             read -r -p "Éléments à télécharger : " sel
@@ -1410,10 +3734,17 @@ detect_multi() {
             if [[ "$sel" =~ ^[0-9:,-]+$ ]]; then
                 PLAYLIST_FLAG="--yes-playlist"
                 PLAYLIST_ITEMS=("-I" "$sel")
+                CURRENT_PL_KEY=$(pl_helper upsert "$PLAYLISTS_FILE" "$INFO_FILE" "$url" "" "$sel" "video" "in_progress" "")
             else
                 echo -e "${C_RED}Sélection invalide, vidéo ciblée par défaut.${C_RESET}"
                 PLAYLIST_ITEMS=("-I" "1")
             fi
+            ;;
+        5)
+            CURRENT_PL_KEY=$(pl_helper upsert "$PLAYLISTS_FILE" "$INFO_FILE" "$url" "" "" "video" "in_progress" "")
+            manage_playlist "$CURRENT_PL_KEY"
+            PL_HANDLED=1
+            return 0
             ;;
         *) PLAYLIST_ITEMS=("-I" "1") ;;
     esac
@@ -1465,6 +3796,158 @@ read_links_file() {
     done < "$f"
 }
 
+catalog_menu() {
+    local c_url="${1:-}" p_spec p2_url scan_res pages_ok sel_cnt all_cnt pat_desc dom_desc
+    echo -e "\n${C_CYAN}${C_BOLD}🗂️  COLLECTEUR DE PAGES PAGINÉES (CATALOGUE)${C_RESET}"
+    if [ -n "$c_url" ]; then
+        echo -e "🔗 Lien : ${C_BOLD}${c_url}${C_RESET}"
+    else
+        read -r -p "🔗 Lien de la page (ou motif avec {page}) : " c_url || return 1
+        c_url=$(echo "$c_url" | tr -d '[:space:]')
+        if [[ ! "$c_url" =~ ^https?:// ]]; then
+            echo -e "${C_RED}❌ URL invalide. Elle doit commencer par http:// ou https://${C_RESET}\n"
+            return 1
+        fi
+    fi
+
+    read -r -p "📄 Plage de pages (ex : 1:5, 2:8, 1,3,5 ; Entrée = auto 10 pages max) : " p_spec || return 1
+    p_spec=$(echo "$p_spec" | tr -d '[:space:]')
+    if [ -n "$p_spec" ] && [[ ! "$p_spec" =~ ^[0-9:,-]+$ ]]; then
+        echo -e "${C_RED}❌ Plage invalide (ex : 1:5, 2-8, 1,3,5).${C_RESET}\n"
+        return 1
+    fi
+
+    echo -e "\n${C_BLUE}🔍 Parcours et analyse des pages...${C_RESET}"
+    scan_res=$(crawler scan "$c_url" "${p_spec:-auto}" "$CATALOG_JSON" "" "$COOKIES_FILE")
+    IFS='|' read -r pages_ok sel_cnt all_cnt pat_desc dom_desc <<< "$scan_res"
+
+    if [ "${pages_ok:-0}" -le 1 ] && [[ "$p_spec" =~ [:,] || "$p_spec" =~ - ]] && [[ "$pat_desc" == *"aucune"* ]]; then
+        read -r -p "Lien de la page 2 pour détecter la pagination (Entrée = garder page 1) : " p2_url
+        p2_url=$(echo "$p2_url" | tr -d '[:space:]')
+        if [[ "$p2_url" =~ ^https?:// ]]; then
+            echo -e "\n${C_BLUE}🔍 Nouvel essai avec le modèle de page 2...${C_RESET}"
+            scan_res=$(crawler scan "$c_url" "${p_spec:-auto}" "$CATALOG_JSON" "$p2_url" "$COOKIES_FILE")
+            IFS='|' read -r pages_ok sel_cnt all_cnt pat_desc dom_desc <<< "$scan_res"
+        fi
+    fi
+
+    if [ "${sel_cnt:-0}" -eq 0 ] && [ "${all_cnt:-0}" -eq 0 ]; then
+        echo -e "${C_RED}❌ Aucun lien vidéo détecté.${C_RESET}"
+        echo -e "${C_YELLOW}   Astuce : vérifie le lien, configure une connexion (o > 9) si nécessaire, ou note que les listes chargées uniquement en JavaScript ne sont pas visibles dans le HTML brut.${C_RESET}\n"
+        return 1
+    fi
+
+    local source="selected"
+    [ "${sel_cnt:-0}" -eq 0 ] && source="all"
+
+    local rows=() _line total i idx lu lt lp rep kw spec dest exp_cnt
+    while true; do
+        rows=()
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            [ -n "$_line" ] && rows+=("$_line")
+        done < <(crawler list "$CATALOG_JSON" "$source")
+        total=${#rows[@]}
+
+        echo -e "\n${C_GREEN}✅ ${pages_ok:-0} page(s) scannée(s)${C_RESET} | Pagination : ${C_BOLD}${pat_desc}${C_RESET}"
+        if [ "$source" = "selected" ]; then
+            echo -e "🎯 Motif retenu : ${C_BOLD}${dom_desc}${C_RESET} (${total} liens sur ${all_cnt} candidats)"
+        elif [ "$source" = "all" ]; then
+            echo -e "🌐 Tous les liens candidats : ${C_BOLD}${total}${C_RESET}"
+        else
+            echo -e "🔍 Filtre actif (${source#filter:}) : ${C_BOLD}${total} lien(s)${C_RESET} sur ${all_cnt}"
+        fi
+
+        if [ "$total" -gt 0 ]; then
+            echo ""
+            local max_prev=10
+            [ "$total" -lt "$max_prev" ] && max_prev=$total
+            for ((i = 0; i < max_prev; i++)); do
+                IFS='|' read -r idx lu lt lp <<< "${rows[i]}"
+                printf "  %3s. %-44s (%s)\n" "$idx" "${lt:0:44}" "${lu:0:42}"
+            done
+            [ "$total" -gt 10 ] && echo "  ... et $((total - 10)) autre(s)"
+        else
+            echo -e "${C_YELLOW}⚠️  Aucun lien ne correspond au filtre actuel.${C_RESET}"
+        fi
+
+        echo ""
+        [ "$total" -gt 0 ] && echo "  1) 🚀 Tout télécharger ($total liens)"
+        [ "$total" -gt 0 ] && echo "  2) 🔢 Choisir une plage de vidéos (ex : 1:20, 1,3,7)"
+        echo "  3) 🔍 Filtrer par mot-clé dans l'URL/titre (ex : /video/, -bande-annonce ; vide = réinitialiser)"
+        [ "$total" -gt 0 ] && echo "  4) 📋 Voir tous les liens (paginé par 20)"
+        [ "$total" -gt 0 ] && echo "  5) 💾 Enregistrer la liste dans un fichier .txt"
+        read -r -p "Choix (q/Entrée = retour) : " rep
+
+        case "$rep" in
+            ""|q|Q)
+                echo ""
+                return 1
+                ;;
+            1)
+                [ "$total" -eq 0 ] && continue
+                QUEUE=()
+                while IFS= read -r _line || [ -n "$_line" ]; do
+                    [[ "$_line" =~ ^https?:// ]] && QUEUE+=("$_line")
+                done < <(crawler export "$CATALOG_JSON" "$source" all -)
+                [ "${#QUEUE[@]}" -gt 0 ] && return 0
+                ;;
+            2)
+                [ "$total" -eq 0 ] && continue
+                read -r -p "Plage / numéros (ex : 1:20, 1,3,7) : " spec
+                spec=$(echo "$spec" | tr -d '[:space:]')
+                if [ -z "$spec" ] || [[ ! "$spec" =~ ^[0-9:,-]+$ ]]; then
+                    echo -e "${C_RED}Sélection invalide.${C_RESET}"
+                    continue
+                fi
+                QUEUE=()
+                while IFS= read -r _line || [ -n "$_line" ]; do
+                    [[ "$_line" =~ ^https?:// ]] && QUEUE+=("$_line")
+                done < <(crawler export "$CATALOG_JSON" "$source" "$spec" -)
+                if [ "${#QUEUE[@]}" -gt 0 ]; then
+                    return 0
+                fi
+                echo -e "${C_RED}Aucun lien dans cette plage.${C_RESET}"
+                ;;
+            3)
+                read -r -p "Mot-clé(s) (préfixe '-' pour exclure, vide = réinitialiser) : " kw
+                if [ -z "$kw" ]; then
+                    source="selected"
+                    [ "${sel_cnt:-0}" -eq 0 ] && source="all"
+                else
+                    source="filter:${kw}"
+                fi
+                ;;
+            4)
+                [ "$total" -eq 0 ] && continue
+                echo ""
+                i=0
+                local more
+                for _line in "${rows[@]}"; do
+                    IFS='|' read -r idx lu lt lp <<< "$_line"
+                    printf "  %3s. [p.%s] %-40s %s\n" "$idx" "$lp" "${lt:0:40}" "${lu:0:50}"
+                    i=$((i + 1))
+                    if [ $((i % 20)) -eq 0 ] && [ "$i" -lt "$total" ]; then
+                        read -r -p "   -- $i/$total affichés (Entrée = suite, q = arrêter) : " more
+                        [[ "$more" =~ ^[qQ]$ ]] && break
+                    fi
+                done
+                ;;
+            5)
+                [ "$total" -eq 0 ] && continue
+                local def_file="$DOWNLOAD_DIR/catalogue_$(date '+%Y%m%d_%H%M%S').txt"
+                read -r -p "Fichier cible (défaut : $def_file) : " dest
+                dest="${dest:-$def_file}"
+                exp_cnt=$(crawler export "$CATALOG_JSON" "$source" all "$dest")
+                echo -e "${C_GREEN}✅ ${exp_cnt:-0} lien(s) enregistré(s) dans : ${C_BOLD}${dest}${C_RESET}"
+                echo -e "${C_BLUE}💡 Tu pourras le recharger plus tard avec '${C_BOLD}f${C_RESET}${C_BLUE}' (fichier de liens).${C_RESET}"
+                ;;
+            *)
+                echo -e "${C_RED}Choix invalide.${C_RESET}"
+                ;;
+        esac
+    done
+}
+
 get_clipboard() {
     case "$OS_TYPE" in
         termux)
@@ -1514,6 +3997,9 @@ acquire_url() {
     QUEUE=()
     MODE_QUEUE=0
     while true; do
+        CURRENT_PL_KEY=""
+        PL_HANDLED=0
+        PL_BATCH_MODE=0
         raw_url=""
         if [ -n "$INITIAL_URL" ]; then
             raw_url="$INITIAL_URL"
@@ -1522,17 +4008,41 @@ acquire_url() {
             echo -e "${C_CYAN}------------------------------------------------------------${C_RESET}"
             clip_offer
             if [ -z "$raw_url" ]; then
-                echo -e "q = quitter | m = plusieurs liens | f = fichier de liens"
-                read -r -p "🔗 Entre ton lien : " raw_url || exit 0
+                echo -e "q = quitter | p = playlists | i = inachevés | o = options | c = catalogue | m = plusieurs liens | f = fichier de liens"
+                while true; do
+                    read -r -p "🔗 Entre ton lien : " raw_url || exit 0
+                    url=$(echo "$raw_url" | tr -d '[:space:]')
+                    [ -n "$url" ] && break
+                done
             fi
         fi
 
         url=$(echo "$raw_url" | tr -d '[:space:]')
+        [ -z "$url" ] && continue
 
         case "$url" in
             q|Q)
                 echo -e "\n${C_BLUE}À bientôt ! 👋${C_RESET}"
                 exit 0
+                ;;
+            p|P)
+                playlists_menu
+                continue
+                ;;
+            i|I)
+                check_unfinished
+                continue
+                ;;
+            o|O)
+                options_menu
+                continue
+                ;;
+            c|C)
+                if catalog_menu && [ "${#QUEUE[@]}" -gt 0 ]; then
+                    MODE_QUEUE=1
+                    return 0
+                fi
+                continue
                 ;;
             m|M)
                 read_multi
@@ -1565,10 +4075,41 @@ acquire_url() {
         if ! analyze_url detect; then
             echo -e "${C_RED}❌ Impossible de lire ce lien.${C_RESET}"
             explain_error
+            if [ "$AUTO" -eq 0 ] && grep -qiE "$AUTH_ERR_RE" "$ERR_FILE"; then
+                local auth_rep
+                read -r -p "🔐 Connexion requise. Configurer un compte (navigateur / cookies.txt) et réessayer ? (o/N) : " auth_rep
+                if [[ "$auth_rep" =~ ^[oOyY]$ ]] && configure_auth; then
+                    echo -e "\n${C_BLUE}🔍 Nouvel essai d'analyse avec connexion...${C_RESET}"
+                    if analyze_url detect; then
+                        detect_multi
+                        if [ "$PL_HANDLED" -eq 1 ]; then
+                            PL_HANDLED=0
+                            continue
+                        fi
+                        check_duplicate || { echo ""; continue; }
+                        return 0
+                    fi
+                    echo -e "${C_RED}❌ Toujours impossible de lire ce lien.${C_RESET}"
+                    explain_error
+                fi
+            elif [ "$AUTO" -eq 0 ] && grep -qiE "Unsupported URL" "$ERR_FILE"; then
+                local cat_rep
+                read -r -p "🗂️  Ce lien ressemble à une page de catégorie/catalogue. Le scanner en mode Catalogue (pages) ? (o/N) : " cat_rep
+                if [[ "$cat_rep" =~ ^[oOyY]$ ]]; then
+                    if catalog_menu "$url" && [ "${#QUEUE[@]}" -gt 0 ]; then
+                        MODE_QUEUE=1
+                        return 0
+                    fi
+                fi
+            fi
             echo ""
             continue
         fi
         detect_multi
+        if [ "$PL_HANDLED" -eq 1 ]; then
+            PL_HANDLED=0
+            continue
+        fi
         check_duplicate || { echo ""; continue; }
         return 0
     done
@@ -1584,11 +4125,21 @@ probe_url() {
     V_SIZE_MB=""
 
     if [ "$PLAYLIST_FLAG" = "--yes-playlist" ]; then
+        local arch_line="" p_tot="" p_arch="" p_rem="" free_sp=""
+        if [ "$INFO_URL" = "$url" ] && info_ok; then
+            arch_line=$(pl_helper preview-info "$INFO_FILE" "$ARCHIVE_FILE" | head -n 1)
+            IFS='|' read -r p_tot p_arch p_rem <<< "$arch_line"
+        fi
+        free_sp=$(free_disk_space "$DOWNLOAD_DIR")
         echo -e "\n${C_GREEN}=============== FICHE PLAYLIST ===============${C_RESET}"
         echo -e "📌 ${C_BOLD}Titre${C_RESET}      : ${META[2]:-Inconnu}"
         echo -e "👤 ${C_BOLD}Auteur${C_RESET}     : ${META[3]:-Inconnu}"
         echo -e "📚 ${C_BOLD}Vidéos${C_RESET}     : ${META[1]}"
         echo -e "🎯 ${C_BOLD}Sélection${C_RESET}  : ${PLAYLIST_ITEMS[1]:-toutes}"
+        if [ -n "$p_arch" ] && [ "${p_arch:-0}" -gt 0 ]; then
+            echo -e "📦 ${C_BOLD}Archive${C_RESET}    : ${p_arch}/${p_tot} déjà téléchargées (${p_rem} restante(s))"
+        fi
+        echo -e "💽 ${C_BOLD}Libre${C_RESET}      : ${free_sp}"
         echo -e "${C_GREEN}=============================================${C_RESET}\n"
         return 0
     fi
@@ -1658,7 +4209,7 @@ execute_download() {
     local kind="$1"
     shift
     local format_chain=("$@")
-    local success=0
+    local success=0 skipped_pl_errs=0
 
     if ! check_network; then
         echo -e "${C_YELLOW}Téléchargement annulé.${C_RESET}\n"
@@ -1694,9 +4245,16 @@ execute_download() {
     [ "$EMBED_THUMB" = "oui" ]   && base_opts+=("--embed-thumbnail")
     [ "$EMBED_META" = "oui" ]    && base_opts+=("--embed-metadata" "--embed-chapters")
     [ "$SPONSORBLOCK" = "oui" ]  && base_opts+=("--sponsorblock-remove" "sponsor,selfpromo,interaction")
-    [ -n "$COOKIES_FILE" ] && [ -f "$COOKIES_FILE" ] && base_opts+=("--cookies" "$COOKIES_FILE")
-    [ "$PLAYLIST_FLAG" = "--yes-playlist" ] && [ "$ARCHIVE" = "oui" ] \
-        && base_opts+=("--download-archive" "$ARCHIVE_FILE")
+    build_auth_opts
+    [ "${#AUTH_OPTS[@]}" -gt 0 ] && base_opts+=("${AUTH_OPTS[@]}")
+    if [ "$PLAYLIST_FLAG" = "--yes-playlist" ]; then
+        [ "$ARCHIVE" = "oui" ] && base_opts+=("--download-archive" "$ARCHIVE_FILE")
+        if [ "$SKIP_UNAVAILABLE" = "oui" ]; then
+            base_opts+=("--ignore-errors")
+        else
+            base_opts+=("--abort-on-error")
+        fi
+    fi
 
     build_speed_opts
 
@@ -1710,6 +4268,28 @@ execute_download() {
     # Mémorise le lien tant que le téléchargement n'est pas fini (reprise possible)
     pending_add
 
+    if [ "$PLAYLIST_FLAG" = "--yes-playlist" ]; then
+        local pl_items_val="${PLAYLIST_ITEMS[1]:-}"
+        if [ -z "$CURRENT_PL_KEY" ] && [ "$INFO_URL" = "$url" ] && info_ok; then
+            CURRENT_PL_KEY=$(pl_helper upsert "$PLAYLISTS_FILE" "$INFO_FILE" "$url" "$CURRENT_PROFILE" "$pl_items_val" "$kind" "in_progress" "")
+        elif [ -n "$CURRENT_PL_KEY" ]; then
+            pl_helper set-meta "$PLAYLISTS_FILE" "$CURRENT_PL_KEY" profile "$CURRENT_PROFILE"
+            pl_helper set-meta "$PLAYLISTS_FILE" "$CURRENT_PL_KEY" kind "$kind"
+            pl_helper set-meta "$PLAYLISTS_FILE" "$CURRENT_PL_KEY" status "in_progress"
+            [ "$PL_BATCH_MODE" -eq 0 ] && pl_helper set-meta "$PLAYLISTS_FILE" "$CURRENT_PL_KEY" items "$pl_items_val"
+        fi
+    fi
+
+    if [ "$FAST_MODE" = "oui" ] && command -v aria2c &>/dev/null; then
+        local rep_res r_ctrl r_part r_freed
+        rep_res=$(pl_helper repair-aria2 "$DOWNLOAD_DIR")
+        IFS='|' read -r r_ctrl r_part r_freed <<< "$rep_res"
+        if [ "${r_ctrl:-0}" -gt 0 ]; then
+            echo -e "${C_YELLOW}🧹 ${r_ctrl} fichier(s) .aria2 corrompu(s)/vide(s) nettoyé(s) (${r_part:-0} .part réinitialisé(s), ${r_freed:-0 o} libérés) avant reprise.${C_RESET}"
+        fi
+    fi
+
+    DOWNLOAD_ACTIVE=1
     local mode fmt opts fmt_args label err_line tries mi=0
     while [ "$mi" -lt "${#modes[@]}" ]; do
         mode="${modes[$mi]}"
@@ -1728,7 +4308,28 @@ execute_download() {
             # Coupure réseau : on attend puis on reprend le même plan (3 essais)
             tries=0
             while true; do
-                if yt-dlp "${opts[@]}" "${fmt_args[@]}" "$url" 2> "$ERR_FILE"; then
+                local yt_rc=0 err_cnt=0
+                yt-dlp "${opts[@]}" "${fmt_args[@]}" "$url" 2> "$ERR_FILE" || yt_rc=$?
+                if grep -qiE "$DISK_ERR_RE" "$ERR_FILE"; then
+                    yt_rc=1
+                elif [ "$PLAYLIST_FLAG" = "--yes-playlist" ] && [ "$SKIP_UNAVAILABLE" = "oui" ] && ! grep -qiE "$COOKIE_DB_ERR_RE" "$ERR_FILE"; then
+                    err_cnt=$(grep -ci 'ERROR:' "$ERR_FILE" 2>/dev/null || true)
+                    err_cnt=${err_cnt:-0}
+                    if [ "$yt_rc" -eq 0 ]; then
+                        if [ "$err_cnt" -gt 0 ] && [ ! -s "$OUT_FILE" ] && ( is_net_error || grep -qiE "$FMT_ERR_RE" "$ERR_FILE" || { [ "$can_imp" -eq 1 ] && grep -qiE "$IMP_ERR_RE" "$ERR_FILE"; } ); then
+                            yt_rc=1
+                        else
+                            skipped_pl_errs=$err_cnt
+                            success=1
+                            break 3
+                        fi
+                    elif [ "$err_cnt" -gt 0 ] && ! is_net_error && ! grep -qiE "$FMT_ERR_RE" "$ERR_FILE" \
+                        && grep -qiE "Private video|Sign in|age-restricted|members-only|Video unavailable|HTTP Error 404|This video is not available" "$ERR_FILE"; then
+                        skipped_pl_errs=$err_cnt
+                        success=1
+                        break 3
+                    fi
+                elif [ "$yt_rc" -eq 0 ]; then
                     success=1
                     break 3
                 fi
@@ -1743,9 +4344,22 @@ execute_download() {
             err_line=$(grep -i "ERROR" "$ERR_FILE" | tail -n 1 | cut -c1-110)
             echo -e "${C_YELLOW}⚠️ Échec : ${err_line:-erreur inconnue}${C_RESET}"
 
-            # Erreur définitive : inutile d'insister
-            if grep -qiE "Private video|Sign in to confirm your age|Video unavailable|HTTP Error 404" "$ERR_FILE"; then
+            # Espace disque saturé : arrêt immédiat sans réessayer d'autres modes/formats
+            if grep -qiE "$DISK_ERR_RE" "$ERR_FILE"; then
+                echo -e "${C_RED}💾 Espace disque saturé : arrêt immédiat.${C_RESET}"
                 break 2
+            fi
+
+            # Erreur de lecture des cookies navigateur : inutile de retenter les autres formats
+            if grep -qiE "$COOKIE_DB_ERR_RE" "$ERR_FILE"; then
+                break 2
+            fi
+
+            # Erreur définitive : inutile d'insister
+            if grep -qiE "Video unavailable|HTTP Error 404|$AUTH_ERR_RE" "$ERR_FILE"; then
+                if [ "$PLAYLIST_FLAG" != "--yes-playlist" ] || [ "$SKIP_UNAVAILABLE" != "oui" ]; then
+                    break 2
+                fi
             fi
 
             # Erreur non liée au format (réseau, 403, aria2c...) : on passe au mode suivant
@@ -1767,6 +4381,7 @@ execute_download() {
     done
 
     wake_unlock
+    DOWNLOAD_ACTIVE=0
 
     if [ "$success" -eq 1 ]; then
         pending_del
@@ -1790,10 +4405,52 @@ execute_download() {
             echo -e "${C_GREEN}✅ Terminé.${C_RESET} Rien de nouveau (déjà téléchargé ou présent dans l'archive)."
         fi
         echo -e "${C_GREEN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${C_RESET}\n"
+
+        if [ "$PLAYLIST_FLAG" = "--yes-playlist" ] && [ "$skipped_pl_errs" -gt 0 ]; then
+            echo -e "${C_YELLOW}⚠️  ${skipped_pl_errs} vidéo(s) privée(s) ou inaccessible(s) traversée(s) et ignorée(s) (détail dans ${LOG_FILE}).${C_RESET}"
+            {
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] URL: $url | Vidéos ignorées dans la playlist ($skipped_pl_errs)"
+                grep -i 'ERROR:' "$ERR_FILE" 2>/dev/null
+                echo "----------------------------------------"
+            } >> "$LOG_FILE"
+            if grep -qiE "$AUTH_ERR_RE" "$ERR_FILE" && ! has_auth; then
+                echo -e "${C_BLUE}💡 Certaines vidéos demandaient une connexion : configure ton navigateur ou cookies.txt dans ${C_BOLD}Options > 9${C_RESET}${C_BLUE} (touche '${C_BOLD}o${C_RESET}${C_BLUE}' au menu) si ton compte y a accès.${C_RESET}"
+            fi
+            echo ""
+        fi
+
+        if [ "$PLAYLIST_FLAG" = "--yes-playlist" ] && [ -n "$CURRENT_PL_KEY" ]; then
+            [ "$FILE_COUNT" -gt 0 ] && [ -s "$OUT_FILE" ] && \
+                pl_helper set-meta "$PLAYLISTS_FILE" "$CURRENT_PL_KEY" folder_from_outfile "$OUT_FILE"
+            local sync_res arch_cnt rem_cnt tgt_cnt
+            sync_res=$(pl_helper sync-status "$PLAYLISTS_FILE" "$CURRENT_PL_KEY" "$ARCHIVE_FILE")
+            if [ -n "$sync_res" ]; then
+                IFS='|' read -r arch_cnt rem_cnt tgt_cnt <<< "$sync_res"
+                if [ "${rem_cnt:-0}" -gt 0 ]; then
+                    echo -e "${C_YELLOW}📚 Playlist : ${arch_cnt}/${tgt_cnt} téléchargées — il reste ${rem_cnt} vidéo(s) à télécharger (tape 'p' pour continuer).${C_RESET}\n"
+                fi
+            fi
+        fi
         return 0
     fi
 
+    local partial_cnt=0
+    if [ -s "$OUT_FILE" ]; then
+        partial_cnt=$(grep -c . "$OUT_FILE" 2>/dev/null)
+        partial_cnt=${partial_cnt:-0}
+        media_scan
+        history_add
+        if [ "$PLAYLIST_FLAG" = "--yes-playlist" ] && [ -n "$CURRENT_PL_KEY" ]; then
+            pl_helper set-meta "$PLAYLISTS_FILE" "$CURRENT_PL_KEY" folder_from_outfile "$OUT_FILE"
+            pl_helper sync-status "$PLAYLISTS_FILE" "$CURRENT_PL_KEY" "$ARCHIVE_FILE" >/dev/null
+        fi
+    fi
+
     echo -e "\n${C_RED}❌ ÉCHEC DU TÉLÉCHARGEMENT SUR TOUS LES PLANS.${C_RESET}"
+    if [ "$PLAYLIST_FLAG" = "--yes-playlist" ] && [ "$partial_cnt" -gt 0 ]; then
+        echo -e "${C_YELLOW}⏸️  Playlist interrompue après ${partial_cnt} vidéo(s) téléchargée(s).${C_RESET}"
+        echo -e "   Ta progression est enregistrée : tape ${C_BOLD}p${C_RESET} (playlists) ou ${C_BOLD}i${C_RESET} (inachevés) dans le menu pour reprendre."
+    fi
     echo -e "${C_YELLOW}Détail de la cause :${C_RESET}"
     explain_error
 
@@ -1803,6 +4460,19 @@ execute_download() {
         echo "----------------------------------------"
     } >> "$LOG_FILE"
     echo -e "📄 Journal consigné dans : ${C_BOLD}$LOG_FILE${C_RESET}\n"
+    if [ "$AUTO" -eq 0 ] && [ "${_AUTH_RETRYING:-0}" -eq 0 ] && grep -qiE "$AUTH_ERR_RE" "$ERR_FILE"; then
+        if [ "$PLAYLIST_FLAG" = "--no-playlist" ] || [ "$SKIP_UNAVAILABLE" != "oui" ]; then
+            local auth_rep retry_rc
+            read -r -p "🔐 Connexion requise. Configurer un compte (navigateur / cookies.txt) et réessayer ? (o/N) : " auth_rep
+            if [[ "$auth_rep" =~ ^[oOyY]$ ]] && configure_auth; then
+                _AUTH_RETRYING=1
+                execute_download "$kind" "${format_chain[@]}"
+                retry_rc=$?
+                _AUTH_RETRYING=0
+                return $retry_rc
+            fi
+        fi
+    fi
     [ "$NOTIFY_EACH" = "1" ] && notify "Téléchargement échoué" "$url"
     return 1
 }
@@ -1825,6 +4495,7 @@ ask_height() {
 }
 
 run_profile() {
+    CURRENT_PROFILE="$1"
     case "$1" in
         max)
             build_video_chain 0
@@ -1939,7 +4610,8 @@ manual_format() {
         yt-dlp --load-info-json "$INFO_FILE" -F --no-warnings 2>&1 | grep -v '^\['
     else
         local fopts=(-F --no-warnings --no-playlist "${PLAYLIST_ITEMS[@]}" "${IMP_OPTS[@]}")
-        [ -n "$COOKIES_FILE" ] && [ -f "$COOKIES_FILE" ] && fopts+=(--cookies "$COOKIES_FILE")
+        build_auth_opts
+        [ "${#AUTH_OPTS[@]}" -gt 0 ] && fopts+=("${AUTH_OPTS[@]}")
         yt-dlp "${fopts[@]}" "$url" 2>&1 | grep -v '^\['
     fi
     echo ""
@@ -2032,6 +4704,396 @@ queue_menu() {
 }
 
 # ==============================================================================
+#  9B. GESTIONNAIRE ET REPRISE DE PLAYLISTS
+# ==============================================================================
+
+ensure_archive_enabled() {
+    if [ "$ARCHIVE" != "oui" ]; then
+        echo -e "${C_YELLOW}⚠️  L'archive anti-doublons est désactivée : sans elle, les vidéos supprimées seraient retéléchargées.${C_RESET}"
+        local rep
+        read -r -p "L'activer maintenant ? (O/n) : " rep
+        if [[ ! "$rep" =~ ^[nN]$ ]]; then
+            ARCHIVE="oui"
+            save_config
+            echo -e "${C_GREEN}✅ Archive anti-doublons activée.${C_RESET}"
+        fi
+    fi
+}
+
+resume_playlist() {
+    local pl_key="$1"
+    local batch_count="${2:-}"
+    ensure_archive_enabled
+
+    local info=() _line
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        info+=("$_line")
+    done < <(pl_helper get "$PLAYLISTS_FILE" "$pl_key")
+    if [ "${#info[@]}" -lt 7 ]; then
+        echo -e "${C_RED}❌ Playlist introuvable.${C_RESET}"
+        return 1
+    fi
+
+    local pl_url="${info[0]}"
+    local pl_title="${info[1]}"
+    local pl_profile="${info[2]:-max}"
+    local pl_items="${info[3]}"
+
+    url="$pl_url"
+    PLAYLIST_FLAG="--yes-playlist"
+    CURRENT_PL_KEY="$pl_key"
+    IMP_OPTS=()
+    META=()
+    INFO_URL=""
+
+    if [ -n "$batch_count" ]; then
+        local batch_spec
+        batch_spec=$(pl_helper next-batch "$PLAYLISTS_FILE" "$pl_key" "$ARCHIVE_FILE" "$batch_count")
+        if [ -z "$batch_spec" ]; then
+            echo -e "${C_GREEN}✅ Toutes les vidéos ciblées de cette playlist sont déjà dans l'archive.${C_RESET}\n"
+            return 0
+        fi
+        PLAYLIST_ITEMS=("-I" "$batch_spec")
+        PL_BATCH_MODE=1
+    else
+        PL_BATCH_MODE=0
+        if [ -n "$pl_items" ]; then
+            PLAYLIST_ITEMS=("-I" "$pl_items")
+        else
+            PLAYLIST_ITEMS=()
+        fi
+    fi
+
+    local free_sp
+    free_sp=$(free_disk_space "$DOWNLOAD_DIR")
+    echo -e "\n${C_CYAN}${C_BOLD}▶️  Reprise de playlist : ${pl_title}${C_RESET}"
+    echo -e "   🎚️  Profil : ${C_BOLD}${pl_profile}${C_RESET} | 🎯 Sélection : ${C_BOLD}${PLAYLIST_ITEMS[1]:-toutes}${C_RESET} | 💽 Libre : ${C_BOLD}${free_sp}${C_RESET}\n"
+
+    run_profile "$pl_profile"
+    local rc=$?
+    PL_BATCH_MODE=0
+    pl_helper sync-status "$PLAYLISTS_FILE" "$pl_key" "$ARCHIVE_FILE" >/dev/null
+    return $rc
+}
+
+show_playlist_entries() {
+    local pl_key="$1"
+    echo ""
+    echo "Filtrer : 1) Toutes  2) Restantes  3) Sur disque  4) Archivées/transférées"
+    local fchoice flt="all"
+    read -r -p "Filtre (1-4, défaut 1) : " fchoice
+    case "$fchoice" in
+        2) flt="remaining" ;;
+        3) flt="disk" ;;
+        4) flt="archived" ;;
+        *) flt="all" ;;
+    esac
+
+    local rows=() _line
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        [ -n "$_line" ] && rows+=("$_line")
+    done < <(pl_helper entries-status "$PLAYLISTS_FILE" "$pl_key" "$ARCHIVE_FILE" "$DOWNLOAD_DIR" "$flt")
+
+    if [ "${#rows[@]}" -eq 0 ]; then
+        echo -e "${C_YELLOW}Aucune vidéo dans cette catégorie.${C_RESET}"
+        return 0
+    fi
+
+    local total=${#rows[@]} i=0 idx state sz vid title badge more
+    echo ""
+    for _line in "${rows[@]}"; do
+        IFS='|' read -r idx state sz vid title <<< "$_line"
+        case "$state" in
+            disk) badge="✅ disque (${sz})" ;;
+            disk_unarchived) badge="📀 disque non archivé (${sz})" ;;
+            transferred) badge="📦 transférée/archivée" ;;
+            partial) badge="⏸️ partielle (${sz})" ;;
+            *) badge="⬜ à télécharger" ;;
+        esac
+        printf "  %3s. %-26s %s\n" "$idx" "$badge" "${title:0:55}"
+        i=$((i + 1))
+        if [ $((i % 25)) -eq 0 ] && [ "$i" -lt "$total" ]; then
+            read -r -p "   -- $i/$total affichées (Entrée = suite, q = arrêter) : " more
+            [[ "$more" =~ ^[qQ]$ ]] && break
+        fi
+    done
+    echo ""
+}
+
+delete_playlist_videos() {
+    local pl_key="$1"
+    ensure_archive_enabled
+
+    echo -e "\n${C_BOLD}🗑️  Supprimer des vidéos du disque sans les retélécharger${C_RESET}"
+    echo "  t) Toutes les vidéos terminées de cette playlist"
+    echo "  p) Uniquement les fichiers partiels (.part/.aria2/.ytdl)"
+    echo "  Ou entre une plage / des numéros (ex : 1:10, 1-10, 1,3,7)"
+    local spec
+    read -r -p "Choix (Entrée = annuler) : " spec
+    spec=$(echo "$spec" | tr -d '[:space:]')
+    [ -z "$spec" ] && return 0
+
+    local plan_spec="$spec"
+    case "$spec" in
+        t|T) plan_spec="all_disk" ;;
+        p|P) plan_spec="partials" ;;
+        *)
+            if [[ ! "$spec" =~ ^[0-9:,-]+$ ]]; then
+                echo -e "${C_RED}Sélection invalide.${C_RESET}"
+                return 1
+            fi
+            ;;
+    esac
+
+    local plan_lines=() _line
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        [ -n "$_line" ] && plan_lines+=("$_line")
+    done < <(pl_helper delete-plan "$PLAYLISTS_FILE" "$pl_key" "$ARCHIVE_FILE" "$DOWNLOAD_DIR" "$plan_spec")
+
+    if [ "${#plan_lines[@]}" -eq 0 ]; then
+        echo -e "${C_RED}Impossible d'analyser la sélection.${C_RESET}"
+        return 1
+    fi
+
+    local fcnt fsz arch_add
+    IFS='|' read -r fcnt fsz arch_add <<< "${plan_lines[0]}"
+    if [ "${fcnt:-0}" -eq 0 ]; then
+        echo -e "${C_YELLOW}Aucun fichier correspondant trouvé sur le disque.${C_RESET}"
+        return 0
+    fi
+
+    echo -e "\n${C_YELLOW}Aperçu : ${C_BOLD}${fcnt} fichier(s)${C_RESET}${C_YELLOW} à supprimer (${C_BOLD}${fsz}${C_RESET}${C_YELLOW} libérés)${C_RESET}"
+    local i
+    for ((i = 1; i < ${#plan_lines[@]}; i++)); do
+        echo "  - ${plan_lines[i]:0:70}"
+    done
+    [ "$fcnt" -gt 15 ] && echo "  ... et $((fcnt - 15)) autre(s)"
+    if [ "$plan_spec" != "partials" ] && [ "${arch_add:-0}" -gt 0 ]; then
+        echo -e "${C_GREEN}ℹ️  ${arch_add} vidéo(s) seront ajoutées à l'archive pour ne pas être retéléchargées.${C_RESET}"
+    elif [ "$plan_spec" = "partials" ]; then
+        echo -e "${C_BLUE}ℹ️  Fichiers partiels : ils seront retéléchargés lors de la reprise.${C_RESET}"
+    fi
+
+    local rep
+    read -r -p "Confirmer la suppression définitive de ces fichiers ? (o/N) : " rep
+    if [[ ! "$rep" =~ ^[oOyY]$ ]]; then
+        echo -e "${C_YELLOW}Suppression annulée.${C_RESET}"
+        return 0
+    fi
+
+    local exec_res del_cnt freed_sz added_cnt
+    exec_res=$(pl_helper delete-exec "$PLAYLISTS_FILE" "$pl_key" "$ARCHIVE_FILE" "$DOWNLOAD_DIR" "$plan_spec")
+    IFS='|' read -r del_cnt freed_sz added_cnt <<< "$exec_res"
+    pl_helper sync-status "$PLAYLISTS_FILE" "$pl_key" "$ARCHIVE_FILE" >/dev/null
+    echo -e "${C_GREEN}✅ ${del_cnt:-0} fichier(s) supprimé(s) (${freed_sz:-0 Mo} libérés). Archive +${added_cnt:-0}.${C_RESET}\n"
+}
+
+mark_playlist_archive() {
+    local pl_key="$1"
+    local action="$2"
+    if [ "$action" = "add" ]; then
+        ensure_archive_enabled
+        echo -e "\n${C_BOLD}📦 Marquer des vidéos comme déjà transférées / à ignorer${C_RESET}"
+    else
+        echo -e "\n${C_BOLD}🔁 Réautoriser des vidéos à être téléchargées${C_RESET}"
+    fi
+    echo "  t) Toutes les vidéos de la sélection"
+    echo "  Ou entre une plage / des numéros (ex : 1:15, 1-15, 1,3,7)"
+    local spec
+    read -r -p "Choix (Entrée = annuler) : " spec
+    spec=$(echo "$spec" | tr -d '[:space:]')
+    [ -z "$spec" ] && return 0
+
+    local mark_spec="$spec"
+    case "$spec" in
+        t|T) mark_spec="all" ;;
+        *)
+            if [[ ! "$spec" =~ ^[0-9:,-]+$ ]]; then
+                echo -e "${C_RED}Sélection invalide.${C_RESET}"
+                return 1
+            fi
+            ;;
+    esac
+
+    local res chg matched
+    res=$(pl_helper mark-archive "$PLAYLISTS_FILE" "$pl_key" "$ARCHIVE_FILE" "$DOWNLOAD_DIR" "$mark_spec" "$action")
+    IFS='|' read -r chg matched <<< "$res"
+    pl_helper sync-status "$PLAYLISTS_FILE" "$pl_key" "$ARCHIVE_FILE" >/dev/null
+    if [ "$action" = "add" ]; then
+        echo -e "${C_GREEN}✅ ${chg:-0} vidéo(s) ajoutée(s) à l'archive (sur ${matched:-0} ciblée(s)).${C_RESET}\n"
+    else
+        echo -e "${C_GREEN}✅ ${chg:-0} vidéo(s) retirée(s) de l'archive (sur ${matched:-0} ciblée(s)).${C_RESET}\n"
+    fi
+}
+
+manage_playlist() {
+    local pl_key="$1"
+    local row k st title prof items total target arch on_disk transf rem part_cnt disk_h part_h pl_url
+    local opt n rep sel _line
+    while true; do
+        row=""
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            IFS='|' read -r k st title prof items total target arch on_disk transf rem part_cnt disk_h part_h pl_url <<< "$_line"
+            if [ "$k" = "$pl_key" ]; then
+                row="$_line"
+                break
+            fi
+        done < <(pl_helper list "$PLAYLISTS_FILE" "$ARCHIVE_FILE" "$DOWNLOAD_DIR" all)
+
+        if [ -z "$row" ]; then
+            echo -e "${C_RED}Playlist introuvable.${C_RESET}"
+            return 1
+        fi
+
+        local free_sp
+        free_sp=$(free_disk_space "$DOWNLOAD_DIR")
+        echo -e "\n${C_CYAN}━━━━━━━━━━ GESTION PLAYLIST ━━━━━━━━━━${C_RESET}"
+        echo -e "📌 ${C_BOLD}${title}${C_RESET}"
+        echo -e "🎚️  Profil : ${C_BOLD}${prof}${C_RESET} | 🎯 Sélection : ${C_BOLD}${items:-toutes (${total})}${C_RESET}"
+        echo -e "📊 Progression : ${C_GREEN}${arch}/${target} archivées${C_RESET} | ⏳ Restantes : ${C_BOLD}${rem}${C_RESET}"
+        echo -e "💾 Sur disque : ${on_disk} terminée(s) (${disk_h}) | 📦 Transférées : ${transf} | ⏸️ Partiels : ${part_cnt}"
+        echo -e "💽 Espace libre : ${C_BOLD}${free_sp}${C_RESET}"
+        echo -e "${C_CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${C_RESET}"
+        echo "1) ▶️  Reprendre la suite (${rem} restante(s))"
+        echo "2) 📦 Télécharger un lot de N vidéos"
+        echo "3) 📋 Voir les vidéos et leur statut"
+        echo "4) 🗑️  Supprimer des vidéos du disque (sans les retélécharger)"
+        echo "5) ✅ Marquer des vidéos comme transférées / à ignorer"
+        echo "6) 🔁 Réautoriser des vidéos à être retéléchargées"
+        echo "7) ⚙️  Changer qualité / sélection / actualiser"
+        echo "8) ❌ Retirer cette playlist de la liste"
+        echo "Entrée) Retour"
+        read -r -p "Choix : " opt
+
+        case "$opt" in
+            1)
+                resume_playlist "$pl_key"
+                ;;
+            2)
+                read -r -p "Combien de vidéos télécharger dans ce lot ? : " n
+                if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -gt 0 ]; then
+                    resume_playlist "$pl_key" "$n"
+                else
+                    echo -e "${C_RED}Nombre invalide.${C_RESET}"
+                fi
+                ;;
+            3)
+                show_playlist_entries "$pl_key"
+                ;;
+            4)
+                delete_playlist_videos "$pl_key"
+                ;;
+            5)
+                mark_playlist_archive "$pl_key" add
+                ;;
+            6)
+                mark_playlist_archive "$pl_key" remove
+                ;;
+            7)
+                echo ""
+                echo "a) Changer la qualité / profil (actuel : $prof)"
+                echo "b) Changer la sélection (actuelle : ${items:-toutes})"
+                echo "c) Actualiser la liste depuis Internet"
+                read -r -p "Choix (a/b/c, Entrée = retour) : " sel
+                case "$sel" in
+                    a|A)
+                        choose_profile
+                        if [ -n "$PROFILE" ]; then
+                            pl_helper set-meta "$PLAYLISTS_FILE" "$pl_key" profile "$PROFILE"
+                            echo -e "${C_GREEN}✅ Profil mis à jour : ${PROFILE}${C_RESET}"
+                        fi
+                        ;;
+                    b|B)
+                        read -r -p "Nouvelle sélection (ex : 1:30, 1,5,9 ; vide = toutes) : " sel
+                        sel=$(echo "$sel" | tr -d '[:space:]')
+                        if [ -z "$sel" ] || [[ "$sel" =~ ^[0-9:,-]+$ ]]; then
+                            pl_helper set-meta "$PLAYLISTS_FILE" "$pl_key" items "$sel"
+                            pl_helper sync-status "$PLAYLISTS_FILE" "$pl_key" "$ARCHIVE_FILE" >/dev/null
+                            echo -e "${C_GREEN}✅ Sélection mise à jour.${C_RESET}"
+                        else
+                            echo -e "${C_RED}Sélection invalide.${C_RESET}"
+                        fi
+                        ;;
+                    c|C)
+                        url="$pl_url"
+                        IMP_OPTS=()
+                        echo -e "${C_BLUE}🔄 Actualisation de la playlist...${C_RESET}"
+                        if analyze_url detect; then
+                            pl_helper upsert "$PLAYLISTS_FILE" "$INFO_FILE" "$url" "$prof" "$items" "" "$st" "" >/dev/null
+                            pl_helper sync-status "$PLAYLISTS_FILE" "$pl_key" "$ARCHIVE_FILE" >/dev/null
+                            echo -e "${C_GREEN}✅ Playlist actualisée.${C_RESET}"
+                        else
+                            echo -e "${C_RED}❌ Impossible d'actualiser.${C_RESET}"
+                            explain_error
+                        fi
+                        ;;
+                esac
+                ;;
+            8)
+                read -r -p "Retirer de la liste (les fichiers sur disque sont conservés) ? (o/N) : " rep
+                if [[ "$rep" =~ ^[oOyY]$ ]]; then
+                    pl_helper remove "$PLAYLISTS_FILE" "$pl_key"
+                    echo -e "${C_GREEN}✅ Retirée de la liste.${C_RESET}\n"
+                    return 0
+                fi
+                ;;
+            "")
+                return 0
+                ;;
+            *)
+                echo -e "${C_RED}Option invalide.${C_RESET}"
+                ;;
+        esac
+    done
+}
+
+playlists_menu() {
+    while true; do
+        local rows=() _line
+        while IFS= read -r _line || [ -n "$_line" ]; do
+            [ -n "$_line" ] && rows+=("$_line")
+        done < <(pl_helper list "$PLAYLISTS_FILE" "$ARCHIVE_FILE" "$DOWNLOAD_DIR" all)
+
+        if [ "${#rows[@]}" -eq 0 ]; then
+            echo -e "\n${C_YELLOW}📚 Aucune playlist enregistrée pour le moment.${C_RESET}"
+            if [ -s "$PENDING_FILE" ]; then
+                local pend_cnt=0
+                while IFS= read -r _line || [ -n "$_line" ]; do
+                    [[ "$_line" =~ ^https?:// ]] || continue
+                    [[ "$_line" =~ ([?&]list=|/playlist(\?|/)) ]] && pend_cnt=$((pend_cnt + 1))
+                done < "$PENDING_FILE"
+                [ "$pend_cnt" -gt 0 ] && echo -e "${C_BLUE}💡 ${pend_cnt} ancienne(s) playlist(s) interrompue(s) détectée(s) — tape '${C_BOLD}i${C_RESET}${C_BLUE}' pour les reprendre.${C_RESET}"
+            fi
+            echo ""
+            return 0
+        fi
+
+        echo -e "\n${C_CYAN}${C_BOLD}📚 PLAYLISTS ENREGISTRÉES${C_RESET}"
+        local i k st title prof items total target arch on_disk transf rem part_cnt disk_h part_h pl_url badge
+        for i in "${!rows[@]}"; do
+            IFS='|' read -r k st title prof items total target arch on_disk transf rem part_cnt disk_h part_h pl_url <<< "${rows[i]}"
+            if [ "$rem" -eq 0 ] && [ "$part_cnt" -eq 0 ]; then
+                badge="✅ terminée"
+            else
+                badge="⏸️ ${rem} restante(s)"
+            fi
+            printf "  %2d) %-40s [%s/%s | %s | disque: %s | %s]\n" \
+                $((i + 1)) "${title:0:40}" "$arch" "$target" "$prof" "$disk_h" "$badge"
+        done
+        echo ""
+        local n
+        read -r -p "Numéro à gérer (Entrée = retour) : " n
+        [ -z "$n" ] && return 0
+        if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt "${#rows[@]}" ]; then
+            echo -e "${C_RED}Numéro invalide.${C_RESET}"
+            continue
+        fi
+        IFS='|' read -r k _ <<< "${rows[n - 1]}"
+        manage_playlist "$k"
+    done
+}
+
+# ==============================================================================
 #  10. OPTIONS
 # ==============================================================================
 
@@ -2056,15 +5118,17 @@ options_menu() {
         echo " 6) Rangement Musique/Videos .... $SORT"
         echo " 7) Notification + vibration .... $NOTIFY"
         echo " 8) Alerte données mobiles ...... $WIFI_WARN"
-        echo " 9) Cookies (cookies.txt) ....... ${COOKIES_FILE:-aucun}"
+        echo " 9) Connexion / Cookies ......... $(auth_label)"
         echo "10) Archive anti-doublons (playlists) : $ARCHIVE"
+        echo "11) Ignorer vidéos privées/inaccessibles (playlists) : $SKIP_UNAVAILABLE"
         if [ "$OS_TYPE" = "termux" ]; then
-            echo "11) Activer 'Partager vers Termux'"
+            echo "12) Activer 'Partager vers Termux'"
         else
-            echo "11) Installer 'telecharger' dans le PATH"
+            echo "12) Installer 'telecharger' dans le PATH"
         fi
-        echo "12) Voir l'historique"
-        echo "13) Voir le journal d'erreurs"
+        echo "13) Voir l'historique"
+        echo "14) Voir le journal d'erreurs"
+        echo "15) Voir les téléchargements inachevés"
         read -r -p "Option : " opt
 
         case "$opt" in
@@ -2091,31 +5155,26 @@ options_menu() {
                 fi
                 ;;
             8) toggle WIFI_WARN ;;
-            9)
-                read -r -p "Chemin du cookies.txt (vide = aucun) : " p
-                if [ -z "$p" ]; then
-                    COOKIES_FILE=""
-                elif [ -f "$p" ]; then
-                    COOKIES_FILE="$p"
-                else
-                    echo -e "${C_RED}Fichier introuvable.${C_RESET}"
-                fi
-                ;;
+            9) configure_auth ;;
             10) toggle ARCHIVE ;;
-            11)
+            11) toggle SKIP_UNAVAILABLE ;;
+            12)
                 if [ "$OS_TYPE" = "termux" ]; then
                     install_share
                 else
                     install_self
                 fi
                 ;;
-            12)
+            13)
                 echo -e "\n${C_BOLD}Derniers téléchargements :${C_RESET}"
                 if [ -f "$HISTORY_FILE" ]; then tail -n 15 "$HISTORY_FILE"; else echo "(vide)"; fi
                 ;;
-            13)
+            14)
                 echo -e "\n${C_BOLD}Dernières erreurs :${C_RESET}"
                 if [ -f "$LOG_FILE" ]; then tail -n 20 "$LOG_FILE"; else echo "(aucune)"; fi
+                ;;
+            15)
+                check_unfinished
                 ;;
             "") break ;;
             *) echo -e "${C_RED}Option invalide.${C_RESET}" ;;
@@ -2191,5 +5250,4 @@ if [ "$AUTO" -eq 1 ]; then
     exit $?
 fi
 
-check_unfinished
 menu
