@@ -447,6 +447,15 @@ install_self() {
         termux-fix-shebang "$bin/telecharger" &>/dev/null
     fi
 
+    if [ "$OS_TYPE" = "windows" ]; then
+        local self_dir cmd_src
+        self_dir=$(dirname "$self")
+        cmd_src="$self_dir/telecharger.cmd"
+        if [ -f "$cmd_src" ] && [ "$cmd_src" != "$bin/telecharger.cmd" ]; then
+            cp "$cmd_src" "$bin/telecharger.cmd" 2>/dev/null || true
+        fi
+    fi
+
     echo -e "${C_GREEN}✅ 'telecharger' installé dans ${bin}/telecharger${C_RESET}"
     if [ "$OS_TYPE" != "termux" ] && [[ ":$PATH:" != *":$bin:"* ]]; then
         echo -e "${C_YELLOW}⚠️  Ajoute ce dossier à ton PATH pour lancer 'telecharger' de partout :${C_RESET}"
@@ -1742,7 +1751,7 @@ PYEOF
 }
 
 helper() {
-    "$PYTHON_BIN" -I "$SELECTOR_PY" "$@" 2>/dev/null
+    "$PYTHON_BIN" -X utf8 -I "$SELECTOR_PY" "$@" 2>/dev/null
 }
 
 write_playlist_helper() {
@@ -2782,7 +2791,7 @@ PYEOF
 pl_helper() {
     [ -n "$PYTHON_BIN" ] || return 1
     [ -f "$PLAYLIST_PY" ] || write_playlist_helper
-    "$PYTHON_BIN" -I "$PLAYLIST_PY" "$@" 2>/dev/null
+    "$PYTHON_BIN" -X utf8 -I "$PLAYLIST_PY" "$@" 2>/dev/null
 }
 
 write_crawler() {
@@ -3551,7 +3560,7 @@ PYEOF
 crawler() {
     [ -n "$PYTHON_BIN" ] || return 1
     [ -f "$CRAWLER_PY" ] || write_crawler
-    ( cd "$TMP_DIR" && "$PYTHON_BIN" "$CRAWLER_PY" "$@" )
+    ( cd "$TMP_DIR" && "$PYTHON_BIN" -X utf8 "$CRAWLER_PY" "$@" )
 }
 
 # Le JSON est-il valide ? (en cas d'échec, yt-dlp -J écrit "null")

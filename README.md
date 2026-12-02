@@ -19,7 +19,29 @@ Téléchargeur multimédia interactif, rapide et résilient basé sur `yt-dlp`, 
 - **Intégration adaptée à chaque OS** : lecture du presse-papiers (`termux-clipboard-get`, `pbpaste`, `wl-paste`/`xclip`/`xsel`, `/dev/clipboard`/PowerShell), notifications (`termux-notification`, `osascript`, `notify-send`), anti-veille (`termux-wake-lock`, `caffeinate`) et dossier de téléchargement détecté automatiquement.
 - **Installation simplifiée** : option `--install` et script `install.sh` universel.
 
-## Installation rapide (tous systèmes)
+## Installation rapide
+
+### Windows (PowerShell — 1 commande, sans `bash` requis)
+
+Ouvrez **PowerShell** et exécutez :
+
+```powershell
+irm https://raw.githubusercontent.com/noumedemtamiflorian/telecharger/main/install.ps1 | iex
+```
+
+Le script installe automatiquement **Git for Windows** (`Git Bash`) si absent, **Python**, **FFmpeg**, **yt-dlp**, **aria2** et `curl_cffi` (via `winget`), place `telecharger` et `telecharger.cmd` dans `%USERPROFILE%\.local\bin` et l'ajoute à votre `PATH`. Vous pourrez ensuite taper `telecharger` directement dans PowerShell, CMD ou Git Bash.
+
+Ou via `git clone` :
+
+```powershell
+git clone https://github.com/noumedemtamiflorian/telecharger.git
+cd telecharger
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+*(Vous pouvez aussi lancer le dépôt directement sans installation globale avec `.\telecharger.cmd`.)*
+
+### Linux / macOS / Android (Termux) / WSL
 
 En une commande :
 
@@ -73,13 +95,14 @@ Le script propose d'installer les dépendances manquantes au premier lancement, 
   brew install python ffmpeg yt-dlp aria2
   pip3 install curl_cffi
   ```
-- **Windows (Git Bash)** :
-  Dans PowerShell :
+- **Windows (PowerShell / CMD / Git Bash)** :
+  Le script `install.ps1` installe automatiquement `Git.Git` (Git Bash), `Python.Python.3.12`, `Gyan.FFmpeg`, `yt-dlp.yt-dlp`, `aria2.aria2` et `curl_cffi` via `winget`.
+  Pour une installation manuelle dans PowerShell :
   ```powershell
-  winget install Python.Python.3.12 Gyan.FFmpeg yt-dlp.yt-dlp aria2.aria2
+  winget install Git.Git Python.Python.3.12 Gyan.FFmpeg yt-dlp.yt-dlp aria2.aria2
   pip install curl_cffi
   ```
-  Puis lancez `telecharger` depuis **Git Bash** (ou **WSL**).
+  Puis lancez `telecharger` depuis **PowerShell**, **CMD**, **Git Bash** ou **WSL**.
 
 ## Utilisation
 
