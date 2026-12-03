@@ -115,7 +115,10 @@ telecharger --install-share      # Active "Partager > Termux" (Android uniquemen
 telecharger -h                   # Affiche l'aide
 ```
 
-**Profils disponibles pour `-a` :** `max` (défaut), `1080`, `720`, `480`, `360`, `mp3`, `m4a`.
+**Profils disponibles pour `-a` :** `max` (défaut), `moyen` (~720p), `1080`, `720`, `480`, `360`, `mp3`, `m4a`.
+
+- En mode interactif, le choix **Qualité Moyenne (~720p)** est disponible dans tous les menus (menu principal, choix de profil pour playlists / file d'attente, et liste des formats).
+- En cas d'interruption, la qualité choisie est mémorisée et proposée automatiquement à la reprise (avec possibilité d'en changer).
 
 Exemple :
 ```bash

@@ -32,7 +32,7 @@
 #    telecharger                      Mode interactif
 #    telecharger URL                  Interactif avec lien pré-rempli
 #    telecharger -a URL [profil]      Automatique, sans menu
-#                                     profils : max 1080 720 480 360 mp3 m4a
+#                                     profils : max moyen 1080 720 480 360 mp3 m4a
 #    telecharger --install            Installe 'telecharger' dans le PATH
 #    telecharger --install-share      Active le "Partager vers Termux" (Android)
 #    telecharger -h                   Aide
@@ -399,7 +399,7 @@ show_help() {
     echo "  telecharger --install-share    Active 'Partager vers Termux' (Android)"
     echo "  telecharger -h                 Cette aide"
     echo ""
-    echo "  Profils : max | 1080 | 720 | 480 | 360 | mp3 | m4a  (défaut : max)"
+    echo "  Profils : max | moyen | 1080 | 720 | 480 | 360 | mp3 | m4a  (défaut : max)"
     echo "  Exemple : telecharger -a https://... mp3"
     echo ""
     echo "  Configuration   : $CONF_FILE"
@@ -414,7 +414,8 @@ parse_args() {
             --install-share) install_share; exit $? ;;
             -a|--auto) AUTO=1 ;;
             http://*|https://*) [ -z "$INITIAL_URL" ] && INITIAL_URL="$1" ;;
-            max|1080|720|480|360|mp3|m4a) CLI_PROFILE="$1" ;;
+            max|moyen|1080|720|480|360|mp3|m4a) CLI_PROFILE="$1" ;;
+            medium) CLI_PROFILE="moyen" ;;
             *) echo -e "${C_RED}Argument inconnu : $1${C_RESET}"; show_help; exit 1 ;;
         esac
         shift
@@ -664,14 +665,37 @@ check_duplicate() {
 
 # --- Téléchargements inachevés ------------------------------------------------------
 
+pending_del_url() {
+    local target="$1" _line _u
+    [ -f "$PENDING_FILE" ] || return 0
+    : > "$PENDING_FILE.tmp"
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _u="${_line%%|*}"
+        [ "$_u" = "$target" ] && continue
+        [ -n "$_line" ] && printf '%s\n' "$_line" >> "$PENDING_FILE.tmp"
+    done < "$PENDING_FILE"
+    mv "$PENDING_FILE.tmp" "$PENDING_FILE"
+}
+
 pending_add() {
-    grep -qxF "$url" "$PENDING_FILE" 2>/dev/null || printf '%s\n' "$url" >> "$PENDING_FILE"
+    pending_del_url "$url"
+    printf '%s|%s\n' "$url" "${CURRENT_PROFILE:-}" >> "$PENDING_FILE"
 }
 
 pending_del() {
+    pending_del_url "$url"
+}
+
+pending_get_profile() {
+    local target="$1" _line _u _p=""
     [ -f "$PENDING_FILE" ] || return 0
-    grep -vxF "$url" "$PENDING_FILE" > "$PENDING_FILE.tmp"
-    mv "$PENDING_FILE.tmp" "$PENDING_FILE"
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _u="${_line%%|*}"
+        if [ "$_u" = "$target" ] && [[ "$_line" == *"|"* ]]; then
+            _p="${_line#*|}"
+        fi
+    done < "$PENDING_FILE"
+    echo "$_p"
 }
 
 # Retrouve le lien d'origine d'un fichier à partir de son identifiant [id]
@@ -686,8 +710,24 @@ find_url_for_id() {
     return 0
 }
 
+choose_resume_profile() {
+    local saved_prof="${1:-}" rch
+    PROFILE=""
+    if [ -n "$saved_prof" ]; then
+        echo -e "   🎚️  Qualité mémorisée : ${C_BOLD}$(profile_label "$saved_prof")${C_RESET}"
+        read -r -p "   Entrée = reprendre en $(profile_label "$saved_prof") | c = changer qualité | q = annuler : " rch
+        case "$rch" in
+            "") PROFILE="$saved_prof" ;;
+            c|C) choose_profile ;;
+            *) PROFILE="" ;;
+        esac
+    else
+        choose_profile
+    fi
+}
+
 resume_orphan_item() {
-    local vid="$1" name="$2" purl="" is_pl=0 pl_choice
+    local vid="$1" name="$2" purl="" is_pl=0 pl_choice saved_prof=""
     [ -n "$vid" ] && purl=$(find_url_for_id "$vid")
     if [ -z "$purl" ]; then
         read -r -p "   Lien d'origine introuvable, colle-le : " purl
@@ -697,6 +737,7 @@ resume_orphan_item() {
         echo -e "${C_RED}   Lien invalide, ignoré.${C_RESET}"
         return 1
     fi
+    saved_prof=$(pending_get_profile "$purl")
     url="$purl"
     IMP_OPTS=()
     META=()
@@ -712,10 +753,11 @@ resume_orphan_item() {
                 if [ "$PL_HANDLED" -eq 1 ]; then
                     PL_HANDLED=0
                 elif [ "$PLAYLIST_FLAG" = "--yes-playlist" ]; then
-                    choose_profile
+                    choose_resume_profile "$saved_prof"
                     [ -n "$PROFILE" ] && run_profile "$PROFILE"
                 else
-                    run_profile max
+                    choose_resume_profile "$saved_prof"
+                    [ -n "$PROFILE" ] && run_profile "$PROFILE"
                 fi
                 return 0
             fi
@@ -723,7 +765,8 @@ resume_orphan_item() {
     fi
     PLAYLIST_FLAG="--no-playlist"
     PLAYLIST_ITEMS=()
-    run_profile max
+    choose_resume_profile "$saved_prof"
+    [ -n "$PROFILE" ] && run_profile "$PROFILE"
     return 0
 }
 
@@ -925,12 +968,19 @@ manage_unfinished_playlists() {
         local k st title prof items total target arch on_disk transf rem part_cnt disk_h part_h pl_url rep
         for _line in "${pl_rows[@]}"; do
             IFS='|' read -r k st title prof items total target arch on_disk transf rem part_cnt disk_h part_h pl_url <<< "$_line"
-            echo -e "\n📌 ${C_BOLD}${title:0:65}${C_RESET}  (profil : ${prof})"
+            echo -e "\n📌 ${C_BOLD}${title:0:65}${C_RESET}  (qualité : $(profile_label "$prof"))"
             echo -e "   📊 ${arch}/${target} archivées | ⏳ ${rem} restante(s) | 💾 ${on_disk} sur disque (${disk_h}) | ⏸️ ${part_cnt} partiel(s)"
-            read -r -p "   r = reprendre | g = gérer/supprimer | s = retirer | q = retour | Entrée = suivant : " rep
+            read -r -p "   r = reprendre | c = changer qualité | g = gérer/supprimer | s = retirer | q = retour | Entrée = suivant : " rep
             case "$rep" in
                 q|Q) echo ""; return 0 ;;
                 r|R) resume_playlist "$k" ;;
+                c|C)
+                    choose_profile
+                    if [ -n "$PROFILE" ]; then
+                        pl_helper set-meta "$PLAYLISTS_FILE" "$k" profile "$PROFILE"
+                        resume_playlist "$k"
+                    fi
+                    ;;
                 g|G) manage_playlist "$k" ;;
                 s|S)
                     pl_helper remove "$PLAYLISTS_FILE" "$k"
@@ -943,11 +993,12 @@ manage_unfinished_playlists() {
 
     # 2. Anciens liens de playlist enregistrés dans PENDING_FILE (migration v4.3)
     if [ -s "$PENDING_FILE" ]; then
-        local pending_pls=() p_url conf rep
+        local pending_pls=() p_url conf rep _u saved_prof
         while IFS= read -r _line || [ -n "$_line" ]; do
-            [[ "$_line" =~ ^https?:// ]] || continue
-            if [[ "$_line" =~ ([?&]list=|/playlist(\?|/)) ]] && ! pl_helper has-url "$PLAYLISTS_FILE" "$_line"; then
-                pending_pls+=("$_line")
+            _u="${_line%%|*}"
+            [[ "$_u" =~ ^https?:// ]] || continue
+            if [[ "$_u" =~ ([?&]list=|/playlist(\?|/)) ]] && ! pl_helper has-url "$PLAYLISTS_FILE" "$_u"; then
+                pending_pls+=("$_u")
             fi
         done < "$PENDING_FILE"
 
@@ -959,6 +1010,7 @@ manage_unfinished_playlists() {
                 case "$rep" in
                     q|Q) echo ""; return 0 ;;
                     r|R)
+                        saved_prof=$(pending_get_profile "$p_url")
                         url="$p_url"
                         IMP_OPTS=()
                         META=()
@@ -969,11 +1021,9 @@ manage_unfinished_playlists() {
                             detect_multi
                             if [ "$PL_HANDLED" -eq 1 ]; then
                                 PL_HANDLED=0
-                            elif [ "$PLAYLIST_FLAG" = "--yes-playlist" ]; then
-                                choose_profile
-                                [ -n "$PROFILE" ] && run_profile "$PROFILE"
                             else
-                                run_profile max
+                                choose_resume_profile "$saved_prof"
+                                [ -n "$PROFILE" ] && run_profile "$PROFILE"
                             fi
                         else
                             echo -e "${C_RED}❌ Impossible de lire ce lien.${C_RESET}"
@@ -981,14 +1031,14 @@ manage_unfinished_playlists() {
                         fi
                         ;;
                     s|S)
-                        grep -vxF "$p_url" "$PENDING_FILE" > "$PENDING_FILE.tmp" && mv "$PENDING_FILE.tmp" "$PENDING_FILE"
+                        pending_del_url "$p_url"
                         echo -e "${C_GREEN}   🗑️  Retirée de la file d'attente.${C_RESET}"
                         ;;
                     t|T)
                         read -r -p "   Ignorer et retirer les ${#pending_pls[@]} playlist(s) de la file d'attente ? (o/N) : " conf
                         if [[ "$conf" =~ ^[oOyY]$ ]]; then
                             for p_url in "${pending_pls[@]}"; do
-                                grep -vxF "$p_url" "$PENDING_FILE" > "$PENDING_FILE.tmp" && mv "$PENDING_FILE.tmp" "$PENDING_FILE"
+                                pending_del_url "$p_url"
                             done
                             echo -e "${C_GREEN}   🗑️  ${#pending_pls[@]} playlist(s) retirée(s) de la file d'attente.${C_RESET}"
                             break
@@ -1005,16 +1055,17 @@ check_unfinished() {
     [ "$AUTO" -eq 0 ] || return 0
     local first=1
     while true; do
-        local pl_rows=() pending_pls=() _line
+        local pl_rows=() pending_pls=() _line _u
         while IFS= read -r _line || [ -n "$_line" ]; do
             [ -n "$_line" ] && pl_rows+=("$_line")
         done < <(pl_helper list "$PLAYLISTS_FILE" "$ARCHIVE_FILE" "$DOWNLOAD_DIR" in_progress)
 
         if [ -s "$PENDING_FILE" ]; then
             while IFS= read -r _line || [ -n "$_line" ]; do
-                [[ "$_line" =~ ^https?:// ]] || continue
-                if [[ "$_line" =~ ([?&]list=|/playlist(\?|/)) ]] && ! pl_helper has-url "$PLAYLISTS_FILE" "$_line"; then
-                    pending_pls+=("$_line")
+                _u="${_line%%|*}"
+                [[ "$_u" =~ ^https?:// ]] || continue
+                if [[ "$_u" =~ ([?&]list=|/playlist(\?|/)) ]] && ! pl_helper has-url "$PLAYLISTS_FILE" "$_u"; then
+                    pending_pls+=("$_u")
                 fi
             done < "$PENDING_FILE"
         fi
@@ -1557,7 +1608,14 @@ def plans(v, cap):
     """Liste ordonnée de plans : (format, conteneur, description, hauteur, taille)."""
     dur = num(v.get("duration"))
     vonly, aonly, combo = classify(v.get("formats") or [])
-    vonly, combo = within(vonly, cap), within(combo, cap)
+    vonly_f, combo_f = within(vonly, cap), within(combo, cap)
+    if cap > 0 and not vonly_f and not combo_f:
+        above_h = sorted({height(f) for f in vonly + combo if height(f) > cap})
+        if above_h:
+            nearest = above_h[0]
+            vonly_f = [f for f in vonly if height(f) == nearest]
+            combo_f = [f for f in combo if height(f) == nearest]
+    vonly, combo = vonly_f, combo_f
     out = []
 
     def add(spec, cont, desc, h, size):
@@ -2116,7 +2174,7 @@ def cmd_upsert(args):
     store[key] = {
         "url": pl_url,
         "title": title,
-        "profile": profile or prev.get("profile") or "max",
+        "profile": profile or prev.get("profile") or "",
         "items": items,
         "kind": kind or prev.get("kind") or "video",
         "status": status or prev.get("status") or "in_progress",
@@ -2191,7 +2249,7 @@ def cmd_list(args):
             clean(key),
             clean(pl.get("status") or "in_progress"),
             clean(pl.get("title") or "Playlist"),
-            clean(pl.get("profile") or "max"),
+            clean(pl.get("profile") or ""),
             clean(pl.get("items") or ""),
             str(st["total"]),
             str(st["target"]),
@@ -2215,7 +2273,7 @@ def cmd_get(args):
     vals = [
         pl.get("url") or "",
         clean(pl.get("title") or "Playlist"),
-        pl.get("profile") or "max",
+        pl.get("profile") or "",
         pl.get("items") or "",
         pl.get("kind") or "video",
         pl.get("status") or "in_progress",
@@ -4503,11 +4561,28 @@ ask_height() {
     if [[ "$h" =~ ^[0-9]{3,4}$ ]]; then H="$h"; else H=720; fi
 }
 
+profile_label() {
+    case "${1:-}" in
+        max) echo "Maximale" ;;
+        moyen|medium) echo "Moyenne (~720p)" ;;
+        mp3) echo "Audio MP3" ;;
+        m4a) echo "Audio M4A" ;;
+        [0-9][0-9][0-9]|[0-9][0-9][0-9][0-9]) echo "${1}p" ;;
+        "") echo "non définie" ;;
+        *) echo "$1" ;;
+    esac
+}
+
 run_profile() {
     CURRENT_PROFILE="$1"
     case "$1" in
         max)
             build_video_chain 0
+            execute_download video "${CASCADE[@]}"
+            ;;
+        moyen|medium)
+            CURRENT_PROFILE="moyen"
+            build_video_chain 720
             execute_download video "${CASCADE[@]}"
             ;;
         [0-9][0-9][0-9]|[0-9][0-9][0-9][0-9])
@@ -4536,15 +4611,17 @@ choose_profile() {
     PROFILE=""
     echo -e "${C_BOLD}Quel profil appliquer ?${C_RESET}"
     echo "1) 🌟 Qualité maximale"
-    echo "2) 🎬 Vidéo à résolution choisie"
-    echo "3) 🎵 Audio MP3"
-    echo "4) ⚡ Audio M4A (le plus rapide)"
-    read -r -p "👉 Ton choix [1-4] : " pc
+    echo "2) ⚖️  Qualité moyenne (~720p)"
+    echo "3) 🎬 Vidéo à résolution choisie"
+    echo "4) 🎵 Audio MP3"
+    echo "5) ⚡ Audio M4A (le plus rapide)"
+    read -r -p "👉 Ton choix [1-5] : " pc
     case "$pc" in
         1) PROFILE="max" ;;
-        2) ask_height; PROFILE="$H" ;;
-        3) PROFILE="mp3" ;;
-        4) PROFILE="m4a" ;;
+        2) PROFILE="moyen" ;;
+        3) ask_height; PROFILE="$H" ;;
+        4) PROFILE="mp3" ;;
+        5) PROFILE="m4a" ;;
         *) echo -e "${C_RED}Choix invalide.${C_RESET}" ;;
     esac
 }
@@ -4553,10 +4630,10 @@ choose_profile() {
 # Retour : 0 = un téléchargement a été lancé | 1 = annulé (retour au menu)
 choose_from_list() {
     if [ "$PLAYLIST_FLAG" = "--yes-playlist" ] || [ "$INFO_URL" != "$url" ]; then
-        echo -e "${C_YELLOW}Liste détaillée indisponible pour une playlist : choix par résolution max.${C_RESET}"
-        ask_height
-        run_profile "$H"
-        return 0
+        echo -e "${C_YELLOW}Liste détaillée indisponible pour une playlist : choix du profil.${C_RESET}"
+        choose_profile
+        [ -n "$PROFILE" ] && run_profile "$PROFILE" && return 0
+        return 1
     fi
 
     local rows=() _line
@@ -4564,9 +4641,10 @@ choose_from_list() {
         [ -n "$_line" ] && rows+=("$_line")
     done < <(helper list "$INFO_FILE")
     if [ "${#rows[@]}" -eq 0 ]; then
-        echo -e "${C_YELLOW}Aucun format lisible pour ce site : téléchargement en qualité max automatique.${C_RESET}"
-        run_profile max
-        return 0
+        echo -e "${C_YELLOW}Aucun format détaillé lisible pour ce site : choix du profil.${C_RESET}"
+        choose_profile
+        [ -n "$PROFILE" ] && run_profile "$PROFILE" && return 0
+        return 1
     fi
 
     local i kind spec cont h label prev=""
@@ -4580,6 +4658,7 @@ choose_from_list() {
         fi
         printf "  %2d) %s\n" $((i + 1)) "$label"
     done
+    echo -e "   m) ⚖️  Qualité moyenne (~720p)"
     echo -e "   t) tableau complet / code manuel"
     echo ""
 
@@ -4587,6 +4666,7 @@ choose_from_list() {
     read -r -p "👉 Numéro (Entrée = retour) : " n
     case "$n" in
         "") return 1 ;;
+        m|M) run_profile moyen; return 0 ;;
         t|T) manual_format; return $? ;;
     esac
     if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -lt 1 ] || [ "$n" -gt "${#rows[@]}" ]; then
@@ -4596,8 +4676,18 @@ choose_from_list() {
 
     IFS='|' read -r kind spec cont h label <<< "${rows[n - 1]}"
     if [ "$kind" = "audio" ]; then
+        if [[ "$label" == m4a* ]]; then
+            CURRENT_PROFILE="m4a"
+        else
+            CURRENT_PROFILE="mp3"
+        fi
         execute_download audio "-f $spec" "-f ba/b"
     else
+        if [ "${h:-0}" -gt 0 ]; then
+            CURRENT_PROFILE="$h"
+        else
+            CURRENT_PROFILE="max"
+        fi
         # Le format choisi d'abord, puis les plans de secours à la même hauteur max
         build_video_chain "${h:-0}" quiet
         local first="-f $spec"
@@ -4745,8 +4835,16 @@ resume_playlist() {
 
     local pl_url="${info[0]}"
     local pl_title="${info[1]}"
-    local pl_profile="${info[2]:-max}"
+    local pl_profile="${info[2]:-}"
     local pl_items="${info[3]}"
+
+    if [ -z "$pl_profile" ]; then
+        echo -e "\n${C_YELLOW}Aucun profil enregistré pour cette playlist.${C_RESET}"
+        choose_profile
+        [ -z "$PROFILE" ] && return 1
+        pl_profile="$PROFILE"
+        pl_helper set-meta "$PLAYLISTS_FILE" "$pl_key" profile "$pl_profile"
+    fi
 
     url="$pl_url"
     PLAYLIST_FLAG="--yes-playlist"
@@ -4776,7 +4874,7 @@ resume_playlist() {
     local free_sp
     free_sp=$(free_disk_space "$DOWNLOAD_DIR")
     echo -e "\n${C_CYAN}${C_BOLD}▶️  Reprise de playlist : ${pl_title}${C_RESET}"
-    echo -e "   🎚️  Profil : ${C_BOLD}${pl_profile}${C_RESET} | 🎯 Sélection : ${C_BOLD}${PLAYLIST_ITEMS[1]:-toutes}${C_RESET} | 💽 Libre : ${C_BOLD}${free_sp}${C_RESET}\n"
+    echo -e "   🎚️  Qualité : ${C_BOLD}$(profile_label "$pl_profile")${C_RESET} | 🎯 Sélection : ${C_BOLD}${PLAYLIST_ITEMS[1]:-toutes}${C_RESET} | 💽 Libre : ${C_BOLD}${free_sp}${C_RESET}\n"
 
     run_profile "$pl_profile"
     local rc=$?
@@ -4958,7 +5056,7 @@ manage_playlist() {
         free_sp=$(free_disk_space "$DOWNLOAD_DIR")
         echo -e "\n${C_CYAN}━━━━━━━━━━ GESTION PLAYLIST ━━━━━━━━━━${C_RESET}"
         echo -e "📌 ${C_BOLD}${title}${C_RESET}"
-        echo -e "🎚️  Profil : ${C_BOLD}${prof}${C_RESET} | 🎯 Sélection : ${C_BOLD}${items:-toutes (${total})}${C_RESET}"
+        echo -e "🎚️  Qualité : ${C_BOLD}$(profile_label "$prof")${C_RESET} | 🎯 Sélection : ${C_BOLD}${items:-toutes (${total})}${C_RESET}"
         echo -e "📊 Progression : ${C_GREEN}${arch}/${target} archivées${C_RESET} | ⏳ Restantes : ${C_BOLD}${rem}${C_RESET}"
         echo -e "💾 Sur disque : ${on_disk} terminée(s) (${disk_h}) | 📦 Transférées : ${transf} | ⏸️ Partiels : ${part_cnt}"
         echo -e "💽 Espace libre : ${C_BOLD}${free_sp}${C_RESET}"
@@ -5000,7 +5098,7 @@ manage_playlist() {
                 ;;
             7)
                 echo ""
-                echo "a) Changer la qualité / profil (actuel : $prof)"
+                echo "a) Changer la qualité / profil (actuel : $(profile_label "$prof"))"
                 echo "b) Changer la sélection (actuelle : ${items:-toutes})"
                 echo "c) Actualiser la liste depuis Internet"
                 read -r -p "Choix (a/b/c, Entrée = retour) : " sel
@@ -5009,7 +5107,7 @@ manage_playlist() {
                         choose_profile
                         if [ -n "$PROFILE" ]; then
                             pl_helper set-meta "$PLAYLISTS_FILE" "$pl_key" profile "$PROFILE"
-                            echo -e "${C_GREEN}✅ Profil mis à jour : ${PROFILE}${C_RESET}"
+                            echo -e "${C_GREEN}✅ Qualité mise à jour : $(profile_label "$PROFILE")${C_RESET}"
                         fi
                         ;;
                     b|B)
@@ -5066,10 +5164,11 @@ playlists_menu() {
         if [ "${#rows[@]}" -eq 0 ]; then
             echo -e "\n${C_YELLOW}📚 Aucune playlist enregistrée pour le moment.${C_RESET}"
             if [ -s "$PENDING_FILE" ]; then
-                local pend_cnt=0
+                local pend_cnt=0 _u
                 while IFS= read -r _line || [ -n "$_line" ]; do
-                    [[ "$_line" =~ ^https?:// ]] || continue
-                    [[ "$_line" =~ ([?&]list=|/playlist(\?|/)) ]] && pend_cnt=$((pend_cnt + 1))
+                    _u="${_line%%|*}"
+                    [[ "$_u" =~ ^https?:// ]] || continue
+                    [[ "$_u" =~ ([?&]list=|/playlist(\?|/)) ]] && pend_cnt=$((pend_cnt + 1))
                 done < "$PENDING_FILE"
                 [ "$pend_cnt" -gt 0 ] && echo -e "${C_BLUE}💡 ${pend_cnt} ancienne(s) playlist(s) interrompue(s) détectée(s) — tape '${C_BOLD}i${C_RESET}${C_BLUE}' pour les reprendre.${C_RESET}"
             fi
@@ -5087,7 +5186,7 @@ playlists_menu() {
                 badge="⏸️ ${rem} restante(s)"
             fi
             printf "  %2d) %-40s [%s/%s | %s | disque: %s | %s]\n" \
-                $((i + 1)) "${title:0:40}" "$arch" "$target" "$prof" "$disk_h" "$badge"
+                $((i + 1)) "${title:0:40}" "$arch" "$target" "$(profile_label "$prof")" "$disk_h" "$badge"
         done
         echo ""
         local n
@@ -5200,25 +5299,27 @@ format_menu() {
     while true; do
         echo -e "${C_BOLD}Quelle formule souhaites-tu appliquer ?${C_RESET}"
         echo "1) 🌟 Qualité Maximale (le script choisit le meilleur format réel)"
-        echo "2) 📋 Choisir la qualité (liste des formats + tailles)"
-        echo "3) 🎵 Audio MP3 (conversion 320 kbps, plus lent)"
-        echo "4) ⚡ Audio M4A (flux direct, le plus rapide)"
-        echo "5) 🔍 Tableau complet / code manuel (yt-dlp -F)"
-        echo "6) ⚙️  Options"
-        echo "7) 🔄 Changer de lien"
-        echo "8) 🚪 Quitter"
+        echo "2) ⚖️  Qualité Moyenne (~720p, bon équilibre qualité/poids)"
+        echo "3) 📋 Choisir la qualité (liste des formats + tailles)"
+        echo "4) 🎵 Audio MP3 (conversion 320 kbps, plus lent)"
+        echo "5) ⚡ Audio M4A (flux direct, le plus rapide)"
+        echo "6) 🔍 Tableau complet / code manuel (yt-dlp -F)"
+        echo "7) ⚙️  Options"
+        echo "8) 🔄 Changer de lien"
+        echo "9) 🚪 Quitter"
         echo ""
-        read -r -p "👉 Ton choix [1-8] : " choix
+        read -r -p "👉 Ton choix [1-9] : " choix
 
         case "$choix" in
             1) run_profile max; return 0 ;;
-            2) choose_from_list && return 0 ;;
-            3) run_profile mp3; return 0 ;;
-            4) run_profile m4a; return 0 ;;
-            5) manual_format && return 0 ;;
-            6) options_menu ;;
-            7) clear; return 0 ;;
-            8)
+            2) run_profile moyen; return 0 ;;
+            3) choose_from_list && return 0 ;;
+            4) run_profile mp3; return 0 ;;
+            5) run_profile m4a; return 0 ;;
+            6) manual_format && return 0 ;;
+            7) options_menu ;;
+            8) clear; return 0 ;;
+            9)
                 echo -e "\n${C_BLUE}Fermeture du programme. À bientôt !${C_RESET}"
                 exit 0
                 ;;
